@@ -52,7 +52,7 @@ Use DecompilerServer as the primary source of truth for loaded .NET assemblies. 
 
 ## Tool Choice Bias
 
-- Output is compact by default. Complete source is in `data.code`; omitted source language means C#. Source slices retain `startLine`, `endLine`, and `totalLines`. Use structured IL `instructions`, and use `error.details`/`error.hints` for recovery. Ordinary member summaries identify symbols with `declaringType` + `name`; type summaries retain `fullName`.
+- Output is compact by default. Complete source is in `data.code`; omitted source language means C#; omitted modifier flags (`isStatic`, `isAbstract`, `isVirtual`, `isOverride`) mean `false`. `isReferenceAssembly: true` warns that a loaded DLL is a stripped reference assembly without real method bodies. Source slices retain `startLine`, `endLine`, and `totalLines`. Use structured IL `instructions`, and use `error.details`/`error.hints` for recovery. Ordinary member summaries identify symbols with `declaringType` + `name`; type summaries retain `fullName`.
 - Extended output is a user startup configuration (`DECOMPILER_RESPONSE_MODE=extended`), not a tool argument or an agent-controlled setting.
 
 - `search_symbols` beats broad shell search for unknown names.

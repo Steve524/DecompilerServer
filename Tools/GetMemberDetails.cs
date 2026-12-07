@@ -38,10 +38,12 @@ public static class GetMemberDetailsTool
                 IsStatic = GetIsStatic(entity),
                 IsAbstract = GetIsAbstract(entity),
                 IsVirtual = GetIsVirtual(entity),
+                IsOverride = entity is IMember m && m.IsOverride,
                 Attributes = ExtractAttributes(entity),
                 XmlDoc = ExtractXmlDocumentation(entity),
-                BaseDefinitionId = GetBaseDefinitionId(entity, memberResolver),
-                OverrideIds = GetOverrideIds(entity, inheritanceAnalyzer, memberResolver),
+                BaseDefinitionId = GetBaseDefinitionId(entity, inheritanceAnalyzer, memberResolver),
+                OverrideIds = GetOverrideIds(entity, inheritanceAnalyzer, memberResolver, out var overrideCount),
+                OverrideCount = overrideCount,
                 ImplementorIds = GetImplementorIds(entity, inheritanceAnalyzer, memberResolver)
             };
 
@@ -145,12 +147,12 @@ public static class GetMemberDetailsTool
         return null;
     }
 
-    private static string? GetBaseDefinitionId(IEntity entity, MemberResolver memberResolver)
+    private static string? GetBaseDefinitionId(IEntity entity, InheritanceAnalyzer inheritanceAnalyzer, MemberResolver memberResolver)
     {
-        if (entity is IMember member && member.IsOverride)
+        if (entity is IMethod method && method.IsOverride)
         {
-            var baseDefinition = member.MemberDefinition;
-            if (baseDefinition != null && baseDefinition != member)
+            var baseDefinition = inheritanceAnalyzer.FindBaseDefinition(method);
+            if (baseDefinition != null && !baseDefinition.MetadataToken.IsNil)
             {
                 return memberResolver.GenerateMemberId(baseDefinition);
             }
@@ -158,14 +160,17 @@ public static class GetMemberDetailsTool
         return null;
     }
 
-    private static List<string>? GetOverrideIds(IEntity entity, InheritanceAnalyzer inheritanceAnalyzer, MemberResolver memberResolver)
+    private static List<string>? GetOverrideIds(IEntity entity, InheritanceAnalyzer inheritanceAnalyzer, MemberResolver memberResolver, out int? totalCount)
     {
+        totalCount = null;
         if (entity is IMethod method)
         {
-            var methodId = memberResolver.GenerateMemberId(method);
-            var overrides = inheritanceAnalyzer.GetOverrides(methodId);
-            var overrideIds = overrides.Select(o => o.MemberId).ToList();
-            return overrideIds.Any() ? overrideIds : null;
+            var overrides = inheritanceAnalyzer.FindDerivedOverrideMethods(method);
+            if (overrides.Count == 0)
+                return null;
+            if (overrides.Count > 20)
+                totalCount = overrides.Count;
+            return overrides.Take(20).Select(memberResolver.GenerateMemberId).ToList();
         }
         return null;
     }

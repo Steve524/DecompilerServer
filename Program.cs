@@ -9,12 +9,10 @@ namespace DecompilerServer;
 public partial class Program
 {
     internal const string ServerInstructions = """
-        DecompilerServer inspects loaded .NET assemblies. Use search_symbols first for fragments; use resolve_member_id first for fully-qualified or XML-doc-like guessed symbols.
-        Callers/usages default to assembly scope; scope=workspace scans loaded contexts only and reports searchedContexts. Batch entries report hasMore/nextStartLine; budgetTruncated means the character cap was exhausted.
-        Common parameter names: search_types/search_members use query, not pattern; resolve_member_id/get_decompiled_source/find_usages use memberId; find_callers/find_callees/get_overrides use methodId; get_types_in_namespace uses ns.
-        After resolving a type, use list_members before guessing method names. If a lookup fails, inspect structured error.details, candidates, and hints before retrying.
-        Use status for readiness; list_contexts(includeRegistered=true) pages registered aliases; passing contextAlias activates a registered alias on demand. Use get_server_stats for detailed cache/index diagnostics.
-        Compact output is the default: complete source uses code; omitted source language means C#. Source slices keep actual line bounds, and IL uses structured instructions. Extended output is a user startup setting, not a tool argument.
+        DecompilerServer inspects .NET assemblies. Use search_symbols for fragments, resolve_member_id for qualified guesses, list_members on a type before guessing members, and compare_symbols/compare_contexts across loaded aliases.
+        Params: search_types/search_members take query, not pattern; get_decompiled_source/find_usages take memberId; find_callers/find_callees/get_overrides take methodId; get_types_in_namespace takes ns.
+        Callers/usages default to assembly scope (scope=workspace scans resident contexts). Batch entries report hasMore/nextStartLine; budgetTruncated means char cap hit. On errors, inspect structured error.details, candidates, and hints. Registered aliases activate on first use via contextAlias.
+        Compact output is default (omitted false flags=false, omitted language=C#, source uses code); extended output is a startup env setting, not a tool arg.
         """;
 
     internal static void ConfigureMcpServerOptions(McpServerOptions options)

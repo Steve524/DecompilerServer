@@ -7,7 +7,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class BatchGetDecompiledSourceTool
 {
-    [McpServerTool(ReadOnly = true), Description("Fetch source with character and per-member line caps (default 50). Partial entries have hasMore/nextStartLine; budgetTruncated means the character cap was exhausted.")]
+    [McpServerTool(ReadOnly = true), Description("Batch-decompile members with maxTotalChars and maxLinesPerMember (default 50). Partial entries report hasMore/nextStartLine; budgetTruncated flags char-cap exhaustion.")]
     public static string BatchGetDecompiledSource(string[] memberIds, int maxTotalChars = 200_000, string? contextAlias = null, int maxLinesPerMember = 50)
     {
         return ResponseFormatter.TryExecute<object>(() =>
@@ -74,7 +74,8 @@ public static class BatchGetDecompiledSourceTool
                                 code = firstSlice.Code,
                                 sourceKind = document.SourceKind,
                                 sourcePath = document.SourcePath,
-                                sourceUri = document.SourceUri
+                                sourceUri = document.SourceUri,
+                                isReferenceAssembly = document.IsReferenceAssembly
                             });
                             continue;
                         }
@@ -87,7 +88,8 @@ public static class BatchGetDecompiledSourceTool
                                 language = document.Language,
                                 totalLines = document.TotalLines,
                                 hash = document.Hash,
-                                includeHeader = document.IncludeHeader
+                                includeHeader = document.IncludeHeader,
+                                isReferenceAssembly = document.IsReferenceAssembly
                             },
                             firstSlice = new
                             {

@@ -7,7 +7,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class StatusTool
 {
-    [McpServerTool(ReadOnly = true), Description("Cheap current workspace status: loaded aliases, current alias, active assembly path/MVID, and small cache summary. Use get_server_stats for detailed diagnostics.")]
+    [McpServerTool(ReadOnly = true), Description("Workspace readiness: current alias, loaded contexts, and MVID (registered aliases load on first use).")]
     public static string Status()
     {
         return ResponseFormatter.TryExecute(() =>

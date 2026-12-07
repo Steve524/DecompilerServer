@@ -73,6 +73,19 @@ public static class MemberSummaryModes
                 declaringType = summary.DeclaringType,
                 @namespace = summary.Namespace
             },
+            MemberSummaryMode.Signatures when ResponseFormatter.IsCompact => new
+            {
+                memberId = summary.MemberId,
+                name = summary.Name,
+                kind = summary.Kind,
+                declaringType = summary.DeclaringType,
+                signature = summary.Signature,
+                accessibility = summary.Accessibility,
+                isStatic = summary.IsStatic ? true : (bool?)null,
+                isAbstract = summary.IsAbstract ? true : (bool?)null,
+                isVirtual = summary.IsVirtual ? true : (bool?)null,
+                isOverride = summary.IsOverride ? true : (bool?)null
+            },
             MemberSummaryMode.Signatures => new
             {
                 memberId = summary.MemberId,
@@ -83,7 +96,8 @@ public static class MemberSummaryModes
                 accessibility = summary.Accessibility,
                 isStatic = summary.IsStatic,
                 isAbstract = summary.IsAbstract,
-                isVirtual = summary.IsVirtual
+                isVirtual = summary.IsVirtual,
+                isOverride = summary.IsOverride
             },
             _ => summary
         };

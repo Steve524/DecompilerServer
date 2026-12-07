@@ -14,7 +14,7 @@ public abstract class SearchServiceBase
     protected readonly MemberResolver _memberResolver;
     private readonly BoundedCache<string, SearchResult<MemberSummary>> _searchCache = new(256, 8 * 1024 * 1024, result => 256 + result.Items.Sum(item => 256L + item.Signature.Length * 2));
     private readonly BoundedCache<string, SymbolIndexEntry[]> _symbolIndex = new(1, 64 * 1024 * 1024,
-        entries => entries.Sum(entry => 256L + (entry.Summary.Signature.Length + entry.Summary.FullName.Length + entry.Summary.MemberId.Length) * 2));
+        entries => entries.Sum(e => 64L + (e.Name.Length + e.FullName.Length) * 2L));
     private int _symbolIndexBuilds;
     private readonly object _cacheLock = new();
     private long _cacheVersion = -1;
@@ -38,7 +38,7 @@ public abstract class SearchServiceBase
         bool includeCompilerGenerated = false)
     {
         EnsureCacheCurrent();
-        ValidateRegex(query, regex);
+        var compiledRegex = ValidateAndCompileRegex(query, regex);
 
         // Create cache key from search parameters
         var cacheKey = $"types:{query}:{regex}:{namespaceFilter}:{includeNested}:{limit}:{cursor}:{includeCompilerGenerated}";
@@ -51,7 +51,7 @@ public abstract class SearchServiceBase
         var allTypes = _contextManager.GetAllTypes();
 
         // Apply filters using optimized indexes when possible
-        var filteredTypes = FilterTypes(allTypes, query, regex, namespaceFilter, includeNested)
+        var filteredTypes = FilterTypes(allTypes, query, compiledRegex, namespaceFilter, includeNested)
             .Where(type => includeCompilerGenerated || !TypeSurfaceComparer.IsCompilerGenerated(type));
 
         // Apply pagination
@@ -66,7 +66,7 @@ public abstract class SearchServiceBase
     private IEnumerable<ITypeDefinition> FilterTypes(
         IEnumerable<ITypeDefinition> types,
         string query,
-        bool regex,
+        Regex? compiledRegex,
         string? namespaceFilter,
         bool includeNested)
     {
@@ -83,9 +83,9 @@ public abstract class SearchServiceBase
                 return false;
 
             // Name filter
-            return MatchesQuery(type.Name, query, regex)
-                || MatchesQuery(type.FullName, query, regex)
-                || MatchesQuery(type.ReflectionName, query, regex);
+            return MatchesQuery(type.Name, query, compiledRegex)
+                || MatchesQuery(type.FullName, query, compiledRegex)
+                || MatchesQuery(type.ReflectionName, query, compiledRegex);
         });
     }
 
@@ -111,7 +111,7 @@ public abstract class SearchServiceBase
         bool includeCompilerGenerated = false)
     {
         EnsureCacheCurrent();
-        ValidateRegex(query, regex);
+        var compiledRegex = ValidateAndCompileRegex(query, regex);
 
         // Create cache key from search parameters
         var paramTypesKey = paramTypeFilters != null ? string.Join(",", paramTypeFilters) : "";
@@ -121,24 +121,22 @@ public abstract class SearchServiceBase
         if (_searchCache.TryGetValue(cacheKey, out var cachedResult))
             return cachedResult;
 
-        var compilation = _contextManager.GetCompilation();
+        // Filter types before enumerating members (preserves generic arity siblings and case-insensitivity).
+        IEnumerable<ITypeDefinition> types = !string.IsNullOrEmpty(namespaceFilter)
+            ? _contextManager.GetTypesInNamespace(namespaceFilter)
+            : _contextManager.GetAllTypes();
 
-        // Use optimized type filtering when possible
-        IEnumerable<ITypeDefinition> types;
-        if (!string.IsNullOrEmpty(namespaceFilter))
-        {
-            types = _contextManager.GetTypesInNamespace(namespaceFilter);
-        }
-        else
-        {
-            types = _contextManager.GetAllTypes();
-        }
+        if (!string.IsNullOrEmpty(declaringTypeFilter))
+            types = types.Where(t => MatchesDeclaringTypeDefinition(t, declaringTypeFilter));
+
+        if (!includeCompilerGenerated)
+            types = types.Where(t => !TypeSurfaceComparer.IsCompilerGenerated(t));
 
         var members = types.SelectMany(type => GetAllMembers(type))
             .Where(member => includeCompilerGenerated || !TypeSurfaceComparer.IsCompilerGenerated(member));
 
         // Apply filters
-        var filteredMembers = FilterMembers(members, query, regex, declaringTypeFilter, attributeFilter,
+        var filteredMembers = FilterMembers(members, query, compiledRegex, attributeFilter,
             returnTypeFilter, paramTypeFilters, kind, accessibility, isStatic, isAbstract, isVirtual, genericArity);
 
         var results = ApplyPagination(filteredMembers, limit, cursor, member => CreateMemberSummary(member));
@@ -152,8 +150,7 @@ public abstract class SearchServiceBase
     private IEnumerable<IMember> FilterMembers(
         IEnumerable<IMember> members,
         string query,
-        bool regex,
-        string? declaringTypeFilter,
+        Regex? compiledRegex,
         string? attributeFilter,
         string? returnTypeFilter,
         string[]? paramTypeFilters,
@@ -166,10 +163,6 @@ public abstract class SearchServiceBase
     {
         return members.Where(member =>
         {
-            // Declaring type filter
-            if (!string.IsNullOrEmpty(declaringTypeFilter) && !MatchesDeclaringType(member, declaringTypeFilter))
-                return false;
-
             // Kind filter
             if (!string.IsNullOrEmpty(kind) && !MatchesKind(member, kind))
                 return false;
@@ -190,6 +183,10 @@ public abstract class SearchServiceBase
             if (isVirtual.HasValue && member.IsVirtual != isVirtual.Value)
                 return false;
 
+            // Generic arity filter
+            if (genericArity.HasValue && !MatchesGenericArity(member, genericArity.Value))
+                return false;
+
             // Return type filter
             if (!string.IsNullOrEmpty(returnTypeFilter) && !MatchesReturnType(member, returnTypeFilter))
                 return false;
@@ -198,16 +195,12 @@ public abstract class SearchServiceBase
             if (paramTypeFilters != null && !MatchesParameterTypes(member, paramTypeFilters))
                 return false;
 
-            // Generic arity filter
-            if (genericArity.HasValue && !MatchesGenericArity(member, genericArity.Value))
-                return false;
-
             // Attribute filter
             if (!string.IsNullOrEmpty(attributeFilter) && !HasAttribute(member, attributeFilter))
                 return false;
 
             // Name filter
-            return MatchesMemberQuery(member, query, regex);
+            return MatchesMemberQuery(member, query, compiledRegex);
         });
     }
 
@@ -245,11 +238,20 @@ public abstract class SearchServiceBase
         return _symbolIndex.GetOrAdd("symbols", _ =>
         {
             Interlocked.Increment(ref _symbolIndexBuilds);
-            return _contextManager.GetAllTypes().SelectMany(type =>
-                new[] { new SymbolIndexEntry(type, SymbolResolutionDiagnostics.CreateTypeSummary(type, _memberResolver), TypeSurfaceComparer.IsCompilerGenerated(type)) }
-                    .Concat(TypeSurfaceComparer.GetAddressableMembers(type).Select(member => new SymbolIndexEntry(member,
-                        SymbolResolutionDiagnostics.CreateMemberSummary(member, _memberResolver), TypeSurfaceComparer.IsCompilerGenerated(member)))))
-                .ToArray();
+            var list = new List<SymbolIndexEntry>(4096);
+            foreach (var type in _contextManager.GetAllTypes())
+            {
+                var typeGenerated = TypeSurfaceComparer.IsCompilerGenerated(type);
+                var typeFullName = type.FullName;
+                var typeNamespace = type.Namespace;
+                list.Add(new SymbolIndexEntry(type, type.Name, typeFullName, type.DeclaringType?.FullName, typeNamespace, SymbolKind.TypeDefinition, typeGenerated));
+                foreach (var member in TypeSurfaceComparer.GetAddressableMembers(type))
+                {
+                    var memberGenerated = typeGenerated || TypeSurfaceComparer.IsCompilerGenerated(member);
+                    list.Add(new SymbolIndexEntry(member, member.Name, member.FullName, typeFullName, typeNamespace, member.SymbolKind, memberGenerated));
+                }
+            }
+            return list.ToArray();
         });
     }
 
@@ -281,9 +283,7 @@ public abstract class SearchServiceBase
         Func<TSource, T> selector)
     {
         var items = source.ToList();
-        var startIndex = 0;
-
-        startIndex = ParseCursor(cursor);
+        var startIndex = ToolValidation.ParseCursor(cursor);
 
         var pageItems = items
             .Skip(startIndex)
@@ -297,27 +297,31 @@ public abstract class SearchServiceBase
         return new SearchResult<T>(pageItems, hasMore, nextCursor, items.Count);
     }
 
-    private static int ParseCursor(string? cursor)
+    private static Regex? ValidateAndCompileRegex(string query, bool regex)
     {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
+        if (!regex || string.IsNullOrEmpty(query))
+            return null;
 
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
+        try
+        {
+            return new Regex(query, RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
+        }
+        catch (ArgumentException ex)
+        {
+            throw new ArgumentException($"Invalid regex pattern '{query}': {ex.Message}", nameof(query), ex);
+        }
     }
 
-    protected bool MatchesQuery(string text, string query, bool regex)
+    private static bool MatchesQuery(string text, string query, Regex? compiledRegex)
     {
         if (string.IsNullOrEmpty(query))
             return true;
 
-        if (regex)
+        if (compiledRegex != null)
         {
             try
             {
-                return Regex.IsMatch(text, query, RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
+                return compiledRegex.IsMatch(text);
             }
             catch (RegexMatchTimeoutException)
             {
@@ -328,19 +332,13 @@ public abstract class SearchServiceBase
         return text.Contains(query, StringComparison.OrdinalIgnoreCase);
     }
 
-    private static void ValidateRegex(string query, bool regex)
+    private static bool MatchesDeclaringTypeDefinition(ITypeDefinition declaringType, string declaringTypeFilter)
     {
-        if (!regex || string.IsNullOrEmpty(query))
-            return;
-
-        try
-        {
-            _ = new Regex(query, RegexOptions.IgnoreCase | RegexOptions.Compiled, TimeSpan.FromSeconds(1));
-        }
-        catch (ArgumentException ex)
-        {
-            throw new ArgumentException($"Invalid regex pattern '{query}': {ex.Message}", nameof(query), ex);
-        }
+        return string.Equals(declaringType.Name, declaringTypeFilter, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(declaringType.FullName, declaringTypeFilter, StringComparison.OrdinalIgnoreCase)
+            || string.Equals(declaringType.ReflectionName, declaringTypeFilter, StringComparison.OrdinalIgnoreCase)
+            || declaringType.FullName.EndsWith("." + declaringTypeFilter, StringComparison.OrdinalIgnoreCase)
+            || declaringType.ReflectionName.EndsWith("+" + declaringTypeFilter, StringComparison.OrdinalIgnoreCase);
     }
 
     protected bool MatchesDeclaringType(IMember member, string declaringTypeFilter)
@@ -363,6 +361,9 @@ public abstract class SearchServiceBase
 
     protected bool MatchesKind(IMember member, string kind)
     {
+        if (string.Equals(kind, "constructor", StringComparison.OrdinalIgnoreCase) || string.Equals(kind, "ctor", StringComparison.OrdinalIgnoreCase))
+            return member is IMethod { IsConstructor: true };
+
         var memberKind = member switch
         {
             IMethod => "method",
@@ -384,7 +385,7 @@ public abstract class SearchServiceBase
     protected bool MatchesReturnType(IMember member, string returnTypeFilter)
     {
         var returnType = member.ReturnType != null ? MemberResolver.FormatType(member.ReturnType) : "";
-        return MatchesQuery(returnType, returnTypeFilter, false);
+        return returnType.Contains(returnTypeFilter, StringComparison.OrdinalIgnoreCase);
     }
 
     protected bool MatchesParameterTypes(IMember member, string[] paramTypeFilters)
@@ -396,7 +397,7 @@ public abstract class SearchServiceBase
 
         // Check if all filters match any parameter type
         return paramTypeFilters.All(filter =>
-            paramTypes.Any(paramType => MatchesQuery(paramType, filter, false)));
+            paramTypes.Any(paramType => paramType.Contains(filter, StringComparison.OrdinalIgnoreCase)));
     }
 
     protected bool MatchesGenericArity(IMember member, int genericArity)
@@ -415,19 +416,20 @@ public abstract class SearchServiceBase
             attr.AttributeType.FullName.Contains(attributeFilter, StringComparison.OrdinalIgnoreCase));
     }
 
-    private bool MatchesMemberQuery(IMember member, string query, bool regex)
+    private bool MatchesMemberQuery(IMember member, string query, Regex? compiledRegex)
     {
         if (string.IsNullOrEmpty(query))
             return true;
 
-        var declaringType = member.DeclaringType;
-        var signature = _memberResolver.GetMemberSignature(member);
+        if (MatchesQuery(member.Name, query, compiledRegex) || MatchesQuery(member.FullName, query, compiledRegex))
+            return true;
 
-        return MatchesQuery(member.Name, query, regex)
-            || MatchesQuery(member.FullName, query, regex)
-            || MatchesQuery(signature, query, regex)
-            || (declaringType != null && MatchesQuery($"{declaringType.FullName}.{member.Name}", query, regex))
-            || (declaringType != null && MatchesQuery($"{declaringType.FullName}:{member.Name}", query, regex));
+        var declaringType = member.DeclaringType;
+        if (declaringType != null && (query.Contains(':') || compiledRegex != null) && MatchesQuery($"{declaringType.FullName}:{member.Name}", query, compiledRegex))
+            return true;
+
+        var fastSignature = MemberResolver.FormatFastSignature(member);
+        return MatchesQuery(fastSignature, query, compiledRegex);
     }
 
     protected MemberSummary CreateTypeSummary(ITypeDefinition type)
@@ -461,7 +463,8 @@ public abstract class SearchServiceBase
             Accessibility = member.Accessibility.ToString(),
             IsStatic = member.IsStatic,
             IsAbstract = member.IsAbstract,
-            IsVirtual = member.IsVirtual
+            IsVirtual = member.IsVirtual,
+            IsOverride = member.IsOverride
         };
     }
 
@@ -484,7 +487,7 @@ public abstract class SearchServiceBase
 /// </summary>
 public record SearchCacheStats(int CachedSearches, int TotalResults, double AverageResultsPerSearch, int SymbolIndexBuilds = 0, long EstimatedBytes = 0);
 
-internal sealed record SymbolIndexEntry(IEntity Entity, MemberSummary Summary, bool IsGenerated);
+internal sealed record SymbolIndexEntry(IEntity Entity, string Name, string FullName, string? DeclaringType, string? Namespace, SymbolKind Kind, bool IsGenerated);
 
 /// <summary>
 /// Search result with pagination support
@@ -507,5 +510,6 @@ public record MemberSummary
     public required bool IsStatic { get; init; }
     public required bool IsAbstract { get; init; }
     public bool IsVirtual { get; init; }
+    public bool IsOverride { get; init; }
     public string? Summary { get; init; }
 }

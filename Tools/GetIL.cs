@@ -9,7 +9,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class GetILTool
 {
-    [McpServerTool(ReadOnly = true), Description("Get real IL instructions for a method or constructor. Supports limit/cursor paging and startOffset/endOffset windows. Only format 'IL' is supported.")]
+    [McpServerTool(ReadOnly = true), Description("Get IL instructions for a method/ctor (paged via limit/cursor or startOffset/endOffset).")]
     public static string GetIL(
         string memberId,
         string format = "IL",
@@ -188,7 +188,7 @@ public static class GetILTool
             .ToList();
 
         var normalizedLimit = limit <= 0 ? 500 : Math.Min(limit, 1000);
-        var startIndex = ParseCursor(cursor);
+        var startIndex = ToolValidation.ParseCursor(cursor);
 
         var pageItems = filtered.Skip(startIndex).Take(normalizedLimit).ToList();
         var hasMore = startIndex + normalizedLimit < filtered.Count;
@@ -205,17 +205,6 @@ public static class GetILTool
             hasMore,
             hasMore ? (startIndex + normalizedLimit).ToString() : null,
             isFullBody);
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 
     private sealed record IlInstructionPage(

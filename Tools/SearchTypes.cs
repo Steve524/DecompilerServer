@@ -7,7 +7,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class SearchTypesTool
 {
-    [McpServerTool(ReadOnly = true), Description("Search types by simple or qualified name. Supports regex and filters. Use search_symbols when unsure whether the name is a type or member.")]
+    [McpServerTool(ReadOnly = true), Description("Search types by name or regex with namespace/nested filters.")]
     public static string SearchTypes(
         string query,
         bool regex = false,

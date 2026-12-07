@@ -29,7 +29,7 @@ public static class GenerateHarmonyPatchSkeletonTool
             var notes = new List<string>();
             var code = GenerateHarmonyPatch(method, kinds, includeReflectionTargeting, notes);
 
-            var target = CreateMethodSummary(method, memberResolver);
+            var target = SymbolResolutionDiagnostics.CreateMemberSummary(method, memberResolver);
 
             var result = new GeneratedCodeResult(target, code, notes);
 
@@ -365,23 +365,5 @@ public static class GenerateHarmonyPatchSkeletonTool
         }
 
         return result.Length > 0 ? result.ToString() : "Unknown";
-    }
-
-    private static MemberSummary CreateMethodSummary(IMethod method, MemberResolver memberResolver)
-    {
-        return new MemberSummary
-        {
-            MemberId = memberResolver.GenerateMemberId(method),
-            Name = method.Name,
-            FullName = method.FullName,
-            Kind = method.IsConstructor ? "Constructor" : "Method",
-            DeclaringType = method.DeclaringType?.FullName,
-            Namespace = method.DeclaringType?.Namespace,
-            Signature = memberResolver.GetMemberSignature(method),
-            Accessibility = method.Accessibility.ToString(),
-            IsStatic = method.IsStatic,
-            IsAbstract = method.IsAbstract,
-            IsVirtual = method.IsVirtual
-        };
     }
 }

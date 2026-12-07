@@ -104,7 +104,7 @@ public static class SearchAttributesTool
                 }
             }
 
-            var startIndex = ParseCursor(cursor);
+            var startIndex = ToolValidation.ParseCursor(cursor);
             var pageItems = matchingMembers.Skip(startIndex).Take(limit).ToList();
             var hasMore = startIndex + limit < matchingMembers.Count;
             var nextCursor = hasMore ? (startIndex + limit).ToString() : null;
@@ -113,17 +113,6 @@ public static class SearchAttributesTool
 
             return result;
         });
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 
     private static bool HasAttribute(IEntity entity, string attributeFullName)
@@ -164,7 +153,8 @@ public static class SearchAttributesTool
             Accessibility = member.Accessibility.ToString(),
             IsStatic = member.IsStatic,
             IsAbstract = member.IsAbstract,
-            IsVirtual = member.IsVirtual
+            IsVirtual = member.IsVirtual,
+            IsOverride = member.IsOverride
         };
     }
 

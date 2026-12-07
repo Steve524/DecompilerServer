@@ -7,7 +7,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class FindUsagesTool
 {
-    [McpServerTool(ReadOnly = true), Description("Find usages. scope=assembly (default) or workspace scans currently loaded contexts; results identify searched contexts. Paginate with limit/cursor.")]
+    [McpServerTool(ReadOnly = true), Description("Find member usages (scope=assembly or workspace; paged).")]
     public static string FindUsages(string memberId, int limit = 100, string? cursor = null, string? contextAlias = null, string scope = "assembly")
     {
         return ResponseFormatter.TryExecute(() =>

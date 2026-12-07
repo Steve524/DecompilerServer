@@ -8,7 +8,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class GetSourceSliceTool
 {
-    [McpServerTool(ReadOnly = true), Description("Return a line range of source for a resolved memberId. If a human-entered guess is wrong, use returned candidates/hints before shell fallback.")]
+    [McpServerTool(ReadOnly = true), Description("Return a line range of decompiled/original source for a memberId.")]
     public static string GetSourceSlice(string memberId, int startLine, int endLine, bool includeLineNumbers = false, int context = 0, string? contextAlias = null)
     {
         return ResponseFormatter.TryExecute(() =>

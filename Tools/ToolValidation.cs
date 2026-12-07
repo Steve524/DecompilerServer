@@ -14,7 +14,8 @@ internal static class ToolValidation
                 memberId,
                 session.ContextManager,
                 session.MemberResolver,
-                expectedKind);
+                expectedKind,
+                session.ContextAlias);
         }
 
         return entity;
@@ -36,5 +37,16 @@ internal static class ToolValidation
             return method;
 
         throw SymbolResolutionDiagnostics.CreateWrongKindError(methodId, "method", entity, session.MemberResolver);
+    }
+
+    public static int ParseCursor(string? cursor)
+    {
+        if (string.IsNullOrWhiteSpace(cursor))
+            return 0;
+
+        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
+            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
+
+        return startIndex;
     }
 }

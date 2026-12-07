@@ -7,7 +7,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class UnloadTool
 {
-    [McpServerTool(ReadOnly = false), Description("Unload a loaded context or remove a deferred registration and free its caches and indexes. Registrations are removed by default; set preserveRegistration to keep on-demand activation.")]
+    [McpServerTool(ReadOnly = false), Description("Unload a context and free caches. Set preserveRegistration=true to keep on-demand activation.")]
     public static string Unload(string? contextAlias = null, bool all = false, bool preserveRegistration = false)
     {
         return ResponseFormatter.TryExecute<object>(() =>

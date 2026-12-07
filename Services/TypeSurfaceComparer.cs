@@ -64,9 +64,13 @@ internal static class TypeSurfaceComparer
             .Where(member => !member.MetadataToken.IsNil);
     }
 
-    internal static string GetSurfaceFingerprint(IMember member)
-    {
-        var builder = new ICSharpCode.Decompiler.CSharp.Syntax.TypeSystemAstBuilder
+    [ThreadStatic]
+    private static ICSharpCode.Decompiler.CSharp.Syntax.TypeSystemAstBuilder? s_fingerprintBuilder;
+
+    internal static string GetSurfaceFingerprint(IMember member) => GetSurfaceFingerprint(member, GetThreadFingerprintBuilder());
+
+    private static ICSharpCode.Decompiler.CSharp.Syntax.TypeSystemAstBuilder GetThreadFingerprintBuilder() =>
+        s_fingerprintBuilder ??= new ICSharpCode.Decompiler.CSharp.Syntax.TypeSystemAstBuilder
         {
             AlwaysUseShortTypeNames = false,
             UseKeywordsForBuiltinTypes = false,
@@ -74,6 +78,9 @@ internal static class TypeSurfaceComparer
             ShowConstantValues = true,
             ShowTypeParameterConstraints = true
         };
+
+    private static string GetSurfaceFingerprint(IMember member, ICSharpCode.Decompiler.CSharp.Syntax.TypeSystemAstBuilder builder)
+    {
         // Qualified declarations include modifiers, accessor visibility, constraints and defaults.
         return builder.ConvertEntity(member).ToString();
     }
@@ -147,6 +154,7 @@ internal static class TypeSurfaceComparer
 
     private static Dictionary<string, ComparedMemberSummary> BuildTypeMemberMap(ITypeDefinition type, MemberResolver memberResolver)
     {
+        var builder = GetThreadFingerprintBuilder();
         return GetDirectMembers(type)
             .GroupBy(member => $"{GetNormalizedMemberKind(member)}:{member.Name}", StringComparer.Ordinal)
             .ToDictionary(
@@ -154,7 +162,7 @@ internal static class TypeSurfaceComparer
                 group =>
                 {
                     var ordered = group
-                        .Select(GetSurfaceFingerprint)
+                        .Select(member => GetSurfaceFingerprint(member, builder))
                         .OrderBy(signature => signature, StringComparer.Ordinal)
                         .ToArray();
 

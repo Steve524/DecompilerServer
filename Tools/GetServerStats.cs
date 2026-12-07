@@ -7,7 +7,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class GetServerStatsTool
 {
-    [McpServerTool(ReadOnly = true), Description("Detailed cache, index, timing, and memory-estimate diagnostics for the current context or requested contextAlias. Use status/list_contexts for quick alias checks.")]
+    [McpServerTool(ReadOnly = true), Description("Detailed cache, index, and memory diagnostics for a context.")]
     public static string GetServerStats(string? contextAlias = null)
     {
         return ResponseFormatter.TryExecute<object>(() =>

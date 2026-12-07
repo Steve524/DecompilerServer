@@ -20,6 +20,7 @@ public class MemberResolver
     private readonly object _cacheLock = new();
     private long _cacheVersion = -1;
     private readonly ConcurrentDictionary<string, string> _dependencyPaths = new(StringComparer.OrdinalIgnoreCase);
+    private readonly ConcurrentDictionary<ICSharpCode.Decompiler.Metadata.MetadataFile, string> _moduleMvids = new();
 
     public MemberResolver(AssemblyContextManager contextManager)
     {
@@ -36,10 +37,10 @@ public class MemberResolver
         if (string.IsNullOrWhiteSpace(memberId))
             return null;
 
-        if (Regex.IsMatch(memberId, @"^[0-9a-fA-F]{32}:00000000:[TMPFE]$"))
+        if (IsZeroTokenMemberId(memberId))
             throw new ToolErrorException("invalid_member_id", "A zero metadata token does not identify a real member.", new { input = memberId });
 
-        if (TryGetMvid(memberId, out var mvid) && !string.Equals(mvid, _contextManager.Mvid?.Replace("-", ""), StringComparison.OrdinalIgnoreCase))
+        if (TryGetMvid(memberId, out var mvid) && !string.Equals(mvid, _contextManager.Mvid, StringComparison.OrdinalIgnoreCase))
             throw CreateContextError(memberId, mvid);
 
         // Check cache first
@@ -116,14 +117,24 @@ public class MemberResolver
         if (entity.MetadataToken.IsNil)
             throw new ToolErrorException("invalid_member_id", "Synthetic members without metadata tokens cannot be addressed.");
 
-        var metadata = entity.ParentModule?.MetadataFile?.Metadata;
-        var mvid = metadata != null
-            ? metadata.GetGuid(metadata.GetModuleDefinition().Mvid).ToString("N")
-            : _contextManager.Mvid?.Replace("-", "") ?? new string('0', 32);
-
-        if (!string.Equals(mvid, _contextManager.Mvid?.Replace("-", ""), StringComparison.OrdinalIgnoreCase)
-            && entity.ParentModule?.MetadataFile?.FileName is { } path)
-            _dependencyPaths.TryAdd(mvid, path);
+        var currentMvid = _contextManager.Mvid;
+        var metadataFile = entity.ParentModule?.MetadataFile;
+        string mvid;
+        if (metadataFile == null)
+        {
+            mvid = currentMvid ?? new string('0', 32);
+        }
+        else if (entity.ParentModule == _contextManager.GetCompilation().MainModule && currentMvid != null)
+        {
+            mvid = currentMvid;
+        }
+        else
+        {
+            mvid = _moduleMvids.GetOrAdd(metadataFile, static file =>
+                file.Metadata.GetGuid(file.Metadata.GetModuleDefinition().Mvid).ToString("N"));
+            if (!string.Equals(mvid, currentMvid, StringComparison.OrdinalIgnoreCase) && metadataFile.FileName is { } path)
+                _dependencyPaths.TryAdd(mvid, path);
+        }
 
         var token = MetadataTokens.GetToken(entity.MetadataToken);
         var kind = entity switch
@@ -141,9 +152,39 @@ public class MemberResolver
 
     internal static bool TryGetMvid(string input, out string mvid)
     {
-        var match = Regex.Match(input, @"^([0-9a-fA-F]{32}):[0-9a-fA-F]{8}:[TMPFE]$");
-        mvid = match.Groups[1].Value;
-        return match.Success;
+        if (IsCanonicalMemberId(input))
+        {
+            mvid = input[..32];
+            return true;
+        }
+
+        mvid = string.Empty;
+        return false;
+    }
+
+    private static bool IsCanonicalMemberId(string input)
+    {
+        if (input.Length != 43 || input[32] != ':' || input[41] != ':')
+            return false;
+
+        var kind = input[42];
+        if (kind is not ('T' or 'M' or 'P' or 'F' or 'E'))
+            return false;
+
+        for (var i = 0; i < 32; i++)
+            if (!Uri.IsHexDigit(input[i]))
+                return false;
+
+        for (var i = 33; i < 41; i++)
+            if (!Uri.IsHexDigit(input[i]))
+                return false;
+
+        return true;
+    }
+
+    private static bool IsZeroTokenMemberId(string input)
+    {
+        return IsCanonicalMemberId(input) && input.AsSpan(33, 8).SequenceEqual("00000000");
     }
 
     internal string? GetDependencyPath(string mvid) => _dependencyPaths.GetValueOrDefault(mvid);
@@ -159,8 +200,14 @@ public class MemberResolver
 
     internal void EnsureOwnedEntity(IEntity entity)
     {
+        if (entity.MetadataToken.IsNil)
+            throw new ToolErrorException("invalid_member_id", "Synthetic members without metadata tokens cannot be addressed.");
+
+        if (entity.ParentModule == _contextManager.GetCompilation().MainModule)
+            return;
+
         var id = GenerateMemberId(entity);
-        if (TryGetMvid(id, out var mvid) && !string.Equals(mvid, _contextManager.Mvid?.Replace("-", ""), StringComparison.OrdinalIgnoreCase))
+        if (TryGetMvid(id, out var mvid) && !string.Equals(mvid, _contextManager.Mvid, StringComparison.OrdinalIgnoreCase))
             throw CreateContextError(id, mvid, "member_context_mismatch");
     }
 
@@ -201,6 +248,7 @@ public class MemberResolver
         {
             _resolutionCache.Clear();
             _signatureCache.Clear();
+            _moduleMvids.Clear();
             _cacheVersion = _contextManager.ContextVersion;
         }
     }
@@ -231,6 +279,7 @@ public class MemberResolver
 
             _resolutionCache.Clear();
             _signatureCache.Clear();
+            _moduleMvids.Clear();
             _cacheVersion = version;
         }
     }
@@ -319,8 +368,18 @@ public class MemberResolver
             .Where(member => parameters == null || member is IMethod method && ParametersMatch(method, parameters))
             .Cast<IEntity>().ToArray();
         if (matches.Length > 1)
+        {
+            var exactCase = matches.Where(member => string.Equals(member.Name, requested, StringComparison.Ordinal)).ToArray();
+            if (exactCase.Length == 1)
+                return exactCase[0];
+
+            var candidates = matches.Select(member => SymbolResolutionDiagnostics.CreateMemberSummary((IMember)member, this)).ToArray();
+            var hints = candidates.Take(3)
+                .Select(c => new ToolErrorHint("get_decompiled_source", new { memberId = c.MemberId }, $"Use canonical memberId for {c.Signature}"))
+                .ToArray();
             throw new ToolErrorException("ambiguous_member", "Specify the parameter types or use a canonical memberId.",
-                new { input = typeName + "." + memberName, candidates = matches.Select(member => SymbolResolutionDiagnostics.CreateMemberSummary((IMember)member, this)).ToArray() });
+                new AmbiguousMemberDetails(typeName + "." + memberName, candidates), hints);
+        }
         return matches.SingleOrDefault();
     }
 
@@ -406,6 +465,112 @@ public class MemberResolver
         return $"event {FormatType(evt.ReturnType)} {evt.Name}";
     }
 
+    internal static string FormatFastSignature(IMember member)
+    {
+        var sb = new System.Text.StringBuilder(64);
+        if (member is IEvent)
+            sb.Append("event ");
+        AppendFastType(member.ReturnType, sb);
+        sb.Append(' ').Append(member.Name);
+        if (member is IMethod method)
+        {
+            if (method.TypeParameters.Count > 0)
+            {
+                sb.Append('<');
+                for (var i = 0; i < method.TypeParameters.Count; i++)
+                {
+                    if (i > 0) sb.Append(", ");
+                    sb.Append(method.TypeParameters[i].Name);
+                }
+                sb.Append('>');
+            }
+            sb.Append('(');
+            for (var i = 0; i < method.Parameters.Count; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                var p = method.Parameters[i];
+                if (p.IsParams)
+                    sb.Append("params ");
+                switch (p.ReferenceKind)
+                {
+                    case ReferenceKind.Ref:
+                        sb.Append("ref ");
+                        break;
+                    case ReferenceKind.Out:
+                        sb.Append("out ");
+                        break;
+                    case ReferenceKind.In:
+                        sb.Append("in ");
+                        break;
+                    case ReferenceKind.RefReadOnly:
+                        sb.Append("ref readonly ");
+                        break;
+                }
+                AppendFastType(p.Type, sb);
+                if (!string.IsNullOrEmpty(p.Name))
+                    sb.Append(' ').Append(p.Name);
+            }
+            sb.Append(')');
+        }
+        return sb.ToString();
+    }
+
+    private static void AppendFastType(IType type, System.Text.StringBuilder sb, int depth = 0)
+    {
+        if (depth > 8)
+        {
+            sb.Append(type.Name);
+            return;
+        }
+
+        switch (type)
+        {
+            case ByReferenceType byRef:
+                AppendFastType(byRef.ElementType, sb, depth + 1);
+                return;
+            case ArrayType arrayType:
+                AppendFastType(arrayType.ElementType, sb, depth + 1);
+                sb.Append('[');
+                if (arrayType.Dimensions > 1)
+                    sb.Append(',', arrayType.Dimensions - 1);
+                sb.Append(']');
+                return;
+            case PointerType pointerType:
+                AppendFastType(pointerType.ElementType, sb, depth + 1);
+                sb.Append('*');
+                return;
+            case TupleType tupleType:
+                sb.Append('(');
+                for (var i = 0; i < tupleType.ElementTypes.Length; i++)
+                {
+                    if (i > 0) sb.Append(", ");
+                    AppendFastType(tupleType.ElementTypes[i], sb, depth + 1);
+                    if (!tupleType.ElementNames.IsDefault && i < tupleType.ElementNames.Length && !string.IsNullOrEmpty(tupleType.ElementNames[i]))
+                        sb.Append(' ').Append(tupleType.ElementNames[i]);
+                }
+                sb.Append(')');
+                return;
+            case ParameterizedType paramType:
+                if (paramType.GenericType.IsKnownType(KnownTypeCode.NullableOfT) && paramType.TypeArguments.Count == 1)
+                {
+                    AppendFastType(paramType.TypeArguments[0], sb, depth + 1);
+                    sb.Append('?');
+                    return;
+                }
+                sb.Append(paramType.Name).Append('<');
+                for (var i = 0; i < paramType.TypeArguments.Count; i++)
+                {
+                    if (i > 0) sb.Append(", ");
+                    AppendFastType(paramType.TypeArguments[i], sb, depth + 1);
+                }
+                sb.Append('>');
+                return;
+            default:
+                sb.Append(type.Name);
+                return;
+        }
+    }
+
     internal static string FormatType(IType type) => CreateSignatureBuilder().ConvertType(type).ToString();
 
     private static ICSharpCode.Decompiler.CSharp.Syntax.TypeSystemAstBuilder CreateSignatureBuilder() => new()
@@ -426,3 +591,5 @@ public class MemberResolver
 /// Resolver cache statistics
 /// </summary>
 public record ResolverCacheStats(int CachedResolutions, int SuccessfulResolutions, int FailedResolutions, long EstimatedBytes = 0);
+
+internal sealed record AmbiguousMemberDetails(string Input, MemberSummary[] Candidates);

@@ -59,7 +59,7 @@ public class InheritanceAnalyzer
             transitive ? IsDirectOrIndirectDerivedFrom(type, targetType) : IsDirectDerivedFrom(type, targetType));
 
         // Apply pagination
-        var startIndex = ParseCursor(cursor);
+        var startIndex = ToolValidation.ParseCursor(cursor);
 
         return derivedTypes
             .Skip(startIndex)
@@ -98,7 +98,7 @@ public class InheritanceAnalyzer
             ImplementsInterface(type, targetInterface));
 
         // Apply pagination
-        var startIndex = ParseCursor(cursor);
+        var startIndex = ToolValidation.ParseCursor(cursor);
 
         return implementors
             .Skip(startIndex)
@@ -123,7 +123,7 @@ public class InheritanceAnalyzer
             .GroupBy(method => _memberResolver.GenerateMemberId(method), StringComparer.Ordinal)
             .Select(group => group.First());
 
-        var startIndex = ParseCursor(cursor);
+        var startIndex = ToolValidation.ParseCursor(cursor);
 
         return implementations
             .Skip(startIndex)
@@ -140,20 +140,7 @@ public class InheritanceAnalyzer
         if (method == null)
             return Enumerable.Empty<MemberSummary>();
 
-        var overrides = new List<MemberSummary>();
-
-        // Find base definition
-        var baseDefinition = GetBaseDefinition(method);
-        if (baseDefinition != null && baseDefinition != method)
-        {
-            overrides.Add(CreateMethodSummary(baseDefinition));
-        }
-
-        // Find overridden methods
-        var overriddenMethods = FindOverriddenMethods(method);
-        overrides.AddRange(overriddenMethods.Select(CreateMethodSummary));
-
-        return overrides;
+        return GetOverridesForMethod(method);
     }
 
     /// <summary>
@@ -227,17 +214,6 @@ public class InheritanceAnalyzer
         }
 
         return false;
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 
     private bool IsDirectDerivedFrom(ITypeDefinition type, ITypeDefinition targetBaseType)
@@ -317,55 +293,94 @@ public class InheritanceAnalyzer
                 StringComparison.Ordinal);
     }
 
+    internal IMethod? FindBaseDefinition(IMethod method) => GetBaseDefinition(method);
+
+    internal List<MemberSummary> GetOverridesForMethod(IMethod method)
+    {
+        var results = new List<MemberSummary>();
+        var baseDefinition = GetBaseDefinition(method);
+        if (baseDefinition != null && !IsSameMemberDefinition(baseDefinition, method))
+        {
+            results.Add(CreateMethodSummary(baseDefinition));
+        }
+
+        var overriddenMethods = FindOverriddenMethods(method);
+        results.AddRange(overriddenMethods.Select(CreateMethodSummary));
+        return results;
+    }
+
     private IMethod? GetBaseDefinition(IMethod method)
     {
-        // Find the base virtual method that this method overrides
         if (!method.IsOverride)
             return null;
 
-        var baseType = method.DeclaringType?.DirectBaseTypes.FirstOrDefault()?.GetDefinition();
-        while (baseType != null)
+        // Walk base members in declaring order and stop at the first non-override
+        // so `new virtual` slots do not cross into a hidden base method.
+        IMethod? lastOverride = null;
+        foreach (var candidate in InheritanceHelper.GetBaseMembers(method, includeImplementedInterfaces: false).OfType<IMethod>())
         {
-            var baseMethod = baseType.Methods.FirstOrDefault(m =>
-                m.Name == method.Name &&
-                m.IsVirtual &&
-                SignaturesMatch(m, method));
-
-            if (baseMethod != null)
-                return baseMethod;
-
-            baseType = baseType.DirectBaseTypes.FirstOrDefault()?.GetDefinition();
+            if (candidate.MetadataToken.IsNil)
+                continue;
+            if (!candidate.IsOverride)
+                return candidate;
+            lastOverride = candidate;
         }
 
-        return null;
+        return lastOverride;
+    }
+
+    internal List<IMethod> FindDerivedOverrideMethods(IMethod rootOrTarget)
+    {
+        return FindOverriddenMethods(rootOrTarget).ToList();
     }
 
     private IEnumerable<IMethod> FindOverriddenMethods(IMethod method)
     {
-        // Find methods that override this method in derived types
+        if (method.IsStatic || method.IsSealed || (!method.IsVirtual && !method.IsAbstract && !method.IsOverride))
+            return Enumerable.Empty<IMethod>();
+
         var declaringTypeDef = method.DeclaringType?.GetDefinition();
         if (declaringTypeDef == null)
             return Enumerable.Empty<IMethod>();
 
-        var derivedTypes = FindDerivedTypes(_memberResolver.GenerateMemberId(declaringTypeDef))
-            .Select(summary => _memberResolver.ResolveType(summary.MemberId)?.GetDefinition())
-            .Where(type => type != null)
-            .Cast<ITypeDefinition>();
-
+        var rootSlot = method.IsOverride ? GetBaseDefinition(method) ?? method : method;
         var overriddenMethods = new List<IMethod>();
-
-        foreach (var derivedType in derivedTypes)
+        foreach (var candidateType in _contextManager.GetAllTypes())
         {
-            var overridingMethod = derivedType.Methods.FirstOrDefault(m =>
-                m.Name == method.Name &&
-                m.IsOverride &&
-                SignaturesMatch(m, method));
+            if (candidateType == declaringTypeDef || !IsDerivedFromType(candidateType, declaringTypeDef))
+                continue;
 
-            if (overridingMethod != null)
-                overriddenMethods.Add(overridingMethod);
+            if (InheritanceHelper.GetDerivedMember(method, candidateType) is IMethod derived
+                && derived.IsOverride
+                && !derived.MetadataToken.IsNil
+                && !IsSameMemberDefinition(derived, method))
+            {
+                var derivedRoot = GetBaseDefinition(derived);
+                if (derivedRoot != null && IsSameMemberDefinition(derivedRoot, rootSlot))
+                    overriddenMethods.Add(derived);
+            }
         }
 
         return overriddenMethods;
+    }
+
+    private static bool IsDerivedFromType(ITypeDefinition type, ITypeDefinition targetBase)
+    {
+        var targetName = targetBase.ReflectionName;
+        var visited = new HashSet<ITypeDefinition>();
+        var current = type.DirectBaseTypes
+            .Select(bt => bt.GetDefinition())
+            .FirstOrDefault(bt => bt != null && bt.Kind != TypeKind.Interface);
+        while (current != null && visited.Add(current))
+        {
+            if (current == targetBase || string.Equals(current.ReflectionName, targetName, StringComparison.Ordinal))
+                return true;
+            current = current.DirectBaseTypes
+                .Select(bt => bt.GetDefinition())
+                .FirstOrDefault(bt => bt != null && bt.Kind != TypeKind.Interface);
+        }
+
+        return false;
     }
 
     private bool SignaturesMatch(IMethod method1, IMethod method2)
@@ -406,7 +421,8 @@ public class InheritanceAnalyzer
             Accessibility = method.Accessibility.ToString(),
             IsStatic = method.IsStatic,
             IsAbstract = method.IsAbstract,
-            IsVirtual = method.IsVirtual
+            IsVirtual = method.IsVirtual,
+            IsOverride = method.IsOverride
         };
     }
 
@@ -424,7 +440,8 @@ public class InheritanceAnalyzer
             Accessibility = member.Accessibility.ToString(),
             IsStatic = member.IsStatic,
             IsAbstract = member.IsAbstract,
-            IsVirtual = member.IsVirtual
+            IsVirtual = member.IsVirtual,
+            IsOverride = member.IsOverride
         };
     }
 

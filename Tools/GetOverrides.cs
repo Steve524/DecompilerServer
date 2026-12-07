@@ -7,8 +7,8 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class GetOverridesTool
 {
-    [McpServerTool(ReadOnly = true), Description("Find override chain of a virtual method. Base definition and overrides.")]
-    public static string GetOverrides(string methodId, string? contextAlias = null)
+    [McpServerTool(ReadOnly = true), Description("Find override chain of a virtual/abstract/override method (base definition plus paged overrides).")]
+    public static string GetOverrides(string methodId, int limit = 50, string? cursor = null, string? contextAlias = null)
     {
         return ResponseFormatter.TryExecute(() =>
         {
@@ -24,48 +24,32 @@ public static class GetOverridesTool
 
             var method = ToolValidation.ResolveMethodOrThrow(session, methodId);
 
-            var overrides = inheritanceAnalyzer.GetOverrides(methodId);
-            var overrideList = overrides.ToList();
+            var rootBase = inheritanceAnalyzer.FindBaseDefinition(method) ?? ((method.IsVirtual || method.IsAbstract || method.IsOverride) ? method : null);
 
-            // Separate base definition from overrides
-            MemberSummary? baseDefinition = null;
-            var overrideChain = new List<MemberSummary>();
+            MemberSummary? baseDefinition = rootBase != null
+                ? SymbolResolutionDiagnostics.CreateMemberSummary(rootBase, memberResolver)
+                : null;
 
-            // The first item in the overrides list is typically the base definition if it exists
-            // We need to determine which is the base and which are the overrides
-            foreach (var overrideMethod in overrideList)
+            var allOverrides = inheritanceAnalyzer.FindDerivedOverrideMethods(rootBase ?? method);
+
+            var normalizedLimit = MemberSummaryModes.ClampLimit(limit, 50);
+            var startIndex = ToolValidation.ParseCursor(cursor);
+            var pageItems = allOverrides
+                .Skip(startIndex)
+                .Take(normalizedLimit)
+                .Select(m => SymbolResolutionDiagnostics.CreateMemberSummary(m, memberResolver))
+                .ToList();
+            var nextOffset = (long)startIndex + normalizedLimit;
+            var hasMore = nextOffset < allOverrides.Count;
+
+            return new
             {
-                // For this simplified implementation, we'll treat them all as part of the override chain
-                // A more sophisticated version would properly identify base vs derived
-                overrideChain.Add(overrideMethod);
-            }
-
-            // If the current method is virtual/override, it can serve as the base for this chain
-            if (method.IsVirtual || method.IsOverride)
-            {
-                baseDefinition = new MemberSummary
-                {
-                    MemberId = memberResolver.GenerateMemberId(method),
-                    Name = method.Name,
-                    FullName = method.FullName,
-                    Kind = method.IsConstructor ? "Constructor" : "Method",
-                    DeclaringType = method.DeclaringType?.FullName,
-                    Namespace = method.DeclaringType?.Namespace,
-                    Signature = memberResolver.GetMemberSignature(method),
-                    Accessibility = method.Accessibility.ToString(),
-                    IsStatic = method.IsStatic,
-                    IsAbstract = method.IsAbstract,
-                    IsVirtual = method.IsVirtual
-                };
-            }
-
-            var result = new
-            {
-                baseDefinition = baseDefinition,
-                overrides = overrideChain
+                baseDefinition,
+                overrides = pageItems,
+                hasMore,
+                nextCursor = hasMore ? nextOffset.ToString() : null,
+                totalEstimate = allOverrides.Count
             };
-
-            return result;
         });
     }
 }

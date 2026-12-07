@@ -66,6 +66,9 @@ public class ResponseFormatter
                         MemberDetails details => details.Kind == "Type" || details.DeclaringType == null,
                         _ => true
                     };
+                // Omit default-false modifier flags in compact mode (absent means false).
+                foreach (var property in typeInfo.Properties.Where(property => property.Name is "isStatic" or "isAbstract" or "isVirtual" or "isOverride"))
+                    property.ShouldSerialize = (_, value) => value is true;
             }
         });
         return new JsonSerializerOptions(DefaultOptions) { TypeInfoResolver = resolver };
@@ -160,154 +163,6 @@ public class ResponseFormatter
                 details = details,
                 hints = hints
             }
-        };
-
-        return JsonSerializer.Serialize(response, Options);
-    }
-
-    /// <summary>
-    /// Format a search result with pagination
-    /// </summary>
-    public static string SearchResult<T>(SearchResult<T> result)
-    {
-        var response = new
-        {
-            status = "ok",
-            items = result.Items,
-            hasMore = result.HasMore,
-            nextCursor = result.NextCursor,
-            totalEstimate = result.TotalEstimate
-        };
-
-        return JsonSerializer.Serialize(response, Options);
-    }
-
-    /// <summary>
-    /// Format server status response
-    /// </summary>
-    public static string Status(ServerStatus status)
-    {
-        return JsonSerializer.Serialize(status, Options);
-    }
-
-    /// <summary>
-    /// Format assembly load response
-    /// </summary>
-    public static string AssemblyLoaded(AssemblyInfo info)
-    {
-        var response = new
-        {
-            status = "ok",
-            mvid = info.Mvid,
-            assemblyPath = info.AssemblyPath,
-            types = info.TypeCount,
-            methods = info.MethodCount,
-            namespaces = info.NamespaceCount,
-            warmed = info.Warmed
-        };
-
-        return JsonSerializer.Serialize(response, Options);
-    }
-
-    /// <summary>
-    /// Format source document response
-    /// </summary>
-    public static string SourceDocument(SourceDocument document)
-    {
-        var response = new
-        {
-            memberId = document.MemberId,
-            language = document.Language,
-            totalLines = document.TotalLines,
-            hash = document.Hash,
-            includeHeader = document.IncludeHeader
-        };
-
-        return JsonSerializer.Serialize(response, Options);
-    }
-
-    /// <summary>
-    /// Format source slice response
-    /// </summary>
-    public static string SourceSlice(SourceSlice slice)
-    {
-        var response = new
-        {
-            memberId = slice.MemberId,
-            language = slice.Language,
-            startLine = slice.StartLine,
-            endLine = slice.EndLine,
-            totalLines = slice.TotalLines,
-            hash = slice.Hash,
-            code = slice.Code
-        };
-
-        return JsonSerializer.Serialize(response, Options);
-    }
-
-    /// <summary>
-    /// Format member details response
-    /// </summary>
-    public static string MemberDetails(MemberDetails details)
-    {
-        return JsonSerializer.Serialize(details, Options);
-    }
-
-    /// <summary>
-    /// Format batch response for multiple operations
-    /// </summary>
-    public static string BatchResponse<T>(IEnumerable<T> items)
-    {
-        var response = new
-        {
-            status = "ok",
-            items = items,
-            count = items.Count()
-        };
-
-        return JsonSerializer.Serialize(response, Options);
-    }
-
-    /// <summary>
-    /// Format statistics response
-    /// </summary>
-    public static string Statistics(object stats)
-    {
-        var response = new
-        {
-            status = "ok",
-            stats = stats
-        };
-
-        return JsonSerializer.Serialize(response, Options);
-    }
-
-    /// <summary>
-    /// Format namespace list response
-    /// </summary>
-    public static string NamespaceList(IEnumerable<string> namespaces)
-    {
-        var response = new
-        {
-            status = "ok",
-            namespaces = namespaces.OrderBy(ns => ns),
-            count = namespaces.Count()
-        };
-
-        return JsonSerializer.Serialize(response, Options);
-    }
-
-    /// <summary>
-    /// Format generated code response
-    /// </summary>
-    public static string GeneratedCode(GeneratedCodeResult result)
-    {
-        var response = new
-        {
-            status = "ok",
-            target = result.Target,
-            code = result.Code,
-            notes = result.Notes
         };
 
         return JsonSerializer.Serialize(response, Options);
@@ -413,6 +268,7 @@ public record AssemblyInfo
     public int NamespaceCount { get; init; }
     public bool Warmed { get; init; }
     public bool IsCurrent { get; init; }
+    public bool? IsReferenceAssembly { get; init; }
 }
 
 /// <summary>
@@ -445,10 +301,12 @@ public record MemberDetails
     public bool IsStatic { get; init; }
     public bool IsAbstract { get; init; }
     public bool IsVirtual { get; init; }
+    public bool IsOverride { get; init; }
     public List<AttributeInfo>? Attributes { get; init; }
     public string? XmlDoc { get; init; }
     public string? BaseDefinitionId { get; init; }
     public List<string>? OverrideIds { get; init; }
+    public int? OverrideCount { get; init; }
     public List<string>? ImplementorIds { get; init; }
 }
 
