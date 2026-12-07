@@ -8,7 +8,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class PlanChunkingTool
 {
-    [McpServerTool(ReadOnly = true), Description("Plan line-range chunks for a member's source for LLM-friendly paging. targetChunkSize is an estimated character budget per chunk; overlap is measured in lines.")]
+    [McpServerTool(ReadOnly = true), Description("Plan line-range chunks for a member's source (targetChunkSize in chars, overlap in lines).")]
     public static string PlanChunking(string memberId, int targetChunkSize = 6000, int overlap = 2, string? contextAlias = null)
     {
         return ResponseFormatter.TryExecute(() =>
@@ -84,38 +84,11 @@ public static class PlanChunkingTool
                         nameof(overlap));
                 }
 
-                var chunks = new List<ChunkInfo>();
-                var currentStart = 1;
-
-                while (currentStart <= totalLines)
-                {
-                    var currentEnd = Math.Min(currentStart + targetLinesPerChunk - 1, totalLines);
-
-                    chunks.Add(new ChunkInfo(
-                        currentStart,
-                        currentEnd,
-                        (currentEnd - currentStart + 1) * avgCharsPerLine));
-
-                    if (currentEnd >= totalLines)
-                    {
-                        break;
-                    }
-
-                    // Move to next chunk with overlap consideration
-                    var nextStart = currentEnd + 1 - overlap;
-
-                    // Prevent infinite loop by ensuring we always advance
-                    if (nextStart <= currentStart)
-                    {
-                        nextStart = currentStart + 1;
-                    }
-
-                    currentStart = nextStart;
-                }
+                var chunks = ComputeChunks(totalLines, targetLinesPerChunk, overlap, avgCharsPerLine);
 
                 result = new ChunkPlanResult(
                     memberId,
-                    chunks.ToArray(),
+                    chunks,
                     totalLines,
                     totalLines * avgCharsPerLine,
                     targetChunkSize,
@@ -125,6 +98,40 @@ public static class PlanChunkingTool
 
             return result;
         });
+    }
+
+    internal static ChunkInfo[] ComputeChunks(int totalLines, int targetLinesPerChunk, int overlap, int avgCharsPerLine)
+    {
+        var chunks = new List<ChunkInfo>();
+        var currentStart = 1;
+
+        while (currentStart <= totalLines)
+        {
+            var currentEnd = Math.Min(currentStart + targetLinesPerChunk - 1, totalLines);
+
+            chunks.Add(new ChunkInfo(
+                currentStart,
+                currentEnd,
+                (currentEnd - currentStart + 1) * avgCharsPerLine));
+
+            if (currentEnd >= totalLines)
+            {
+                break;
+            }
+
+            // Move to next chunk with overlap consideration
+            var nextStart = currentEnd + 1 - overlap;
+
+            // Prevent infinite loop by ensuring we always advance
+            if (nextStart <= currentStart)
+            {
+                nextStart = currentStart + 1;
+            }
+
+            currentStart = nextStart;
+        }
+
+        return chunks.ToArray();
     }
 }
 

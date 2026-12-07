@@ -8,13 +8,14 @@ public static class SymbolResolutionDiagnostics
         string input,
         AssemblyContextManager contextManager,
         MemberResolver memberResolver,
-        string? expectedKind = null)
+        string? expectedKind = null,
+        string? contextAlias = null)
     {
         if (!contextManager.IsLoaded)
             return new ToolErrorException("no_assembly_loaded", "No assembly loaded");
 
         if (MemberResolver.TryGetMvid(input, out _))
-            return new ToolErrorException("invalid_member_id", "The metadata token is not present in the owning assembly.", new { memberId = input });
+            return new ToolErrorException("invalid_member_id", "The metadata token is not present in the owning assembly.", new { memberId = input, contextAlias });
 
         var symbol = SymbolParts.Parse(input);
         var hints = new List<ToolErrorHint>();
@@ -36,9 +37,22 @@ public static class SymbolResolutionDiagnostics
 
                 if (!string.IsNullOrWhiteSpace(symbol.MemberName))
                 {
+                    var inheritedMatches = FindInheritedMembers(type, symbol.MemberName!, memberResolver, expectedKind).ToArray();
+                    if (inheritedMatches.Length > 0)
+                    {
+                        candidates.AddRange(inheritedMatches);
+                        var firstBase = inheritedMatches[0];
+                        hints.Insert(0, new ToolErrorHint(
+                            "get_decompiled_source",
+                            new { memberId = firstBase.MemberId },
+                            $"Member '{symbol.MemberName}' is inherited from '{firstBase.DeclaringType}'."));
+                    }
+
                     candidates.AddRange(FindNearbyMembers(type, symbol.MemberName!, memberResolver, expectedKind));
                     code = "member_not_found";
-                    message = $"Type '{type.FullName}' was found, but member '{symbol.MemberName}' was not.";
+                    message = inheritedMatches.Length > 0
+                        ? $"Type '{type.FullName}' does not declare '{symbol.MemberName}' directly; inherited from '{inheritedMatches[0].DeclaringType}'."
+                        : $"Type '{type.FullName}' was found, but member '{symbol.MemberName}' was not.";
                 }
                 else if (!string.Equals(expectedKind, "type", StringComparison.OrdinalIgnoreCase))
                 {
@@ -49,54 +63,174 @@ public static class SymbolResolutionDiagnostics
             }
             else
             {
+                // Handle wrong-namespace type guesses like "Verse.Selector" (real: "RimWorld.Selector")
+                // or 3-part inputs like "Verse.Selector.Select" (type segment: "Selector").
+                // Collect and rank across both segments so a partial hit on the method name never hides an exact type match.
+                var typeSegments = new List<string>(2);
+                var typeLast = ExtractLastSegment(symbol.TypeName!);
+                if (!string.IsNullOrWhiteSpace(typeLast))
+                    typeSegments.Add(typeLast);
+                if (!string.IsNullOrWhiteSpace(symbol.MemberName) && !typeSegments.Contains(symbol.MemberName!, StringComparer.OrdinalIgnoreCase))
+                    typeSegments.Add(symbol.MemberName!);
+
+                var combinedMatches = typeSegments
+                    .SelectMany(segment => FindTypesByShortName(segment, contextManager, memberResolver, limit: 6)
+                        .Select(summary => (Summary: summary, Rank: ScoreShortTypeMatch(summary.Name, segment))))
+                    .OrderBy(item => item.Rank)
+                    .ThenBy(item => item.Summary.Name.Length)
+                    .ThenBy(item => item.Summary.FullName, StringComparer.OrdinalIgnoreCase)
+                    .GroupBy(item => item.Summary.MemberId, StringComparer.Ordinal)
+                    .Select(group => group.First().Summary)
+                    .Take(6)
+                    .ToList();
+
+                if (combinedMatches.Count > 0)
+                {
+                    candidates.AddRange(combinedMatches);
+                    hints.Add(new ToolErrorHint(
+                        "resolve_member_id",
+                        new { memberId = combinedMatches[0].MemberId, contextAlias },
+                        $"Found type '{combinedMatches[0].FullName}' in namespace '{combinedMatches[0].Namespace}'."));
+                }
+
                 code = "type_not_found";
-                message = $"Type '{symbol.TypeName}' could not be found.";
+                message = $"Type '{(!string.IsNullOrWhiteSpace(symbol.MemberName) ? symbol.TypeName + "." + symbol.MemberName : symbol.TypeName)}' could not be found.";
             }
         }
 
         if (candidates.Count == 0)
         {
-            candidates.AddRange(SearchSymbols(input, contextManager, memberResolver, expectedKind, limit: 10));
+            var fallbackQuery = !string.IsNullOrWhiteSpace(symbol.MemberName)
+                ? symbol.MemberName!
+                : ExtractLastSegment(symbol.TypeName ?? input);
+            candidates.AddRange(SearchSymbols(fallbackQuery, contextManager, memberResolver, expectedKind, limit: 6));
         }
 
         var query = !string.IsNullOrWhiteSpace(symbol.MemberName)
             ? symbol.MemberName!
             : !string.IsNullOrWhiteSpace(symbol.TypeName)
-                ? symbol.TypeName!
+                ? ExtractLastSegment(symbol.TypeName!)
                 : input;
 
         hints.Add(new ToolErrorHint(
             "search_symbols",
-            new { query, kind = expectedKind, limit = 10 },
+            new { query, kind = expectedKind, limit = 10, contextAlias },
             "Search canonical symbols before calling memberId follow-up tools."));
 
         if (!string.IsNullOrWhiteSpace(symbol.TypeName))
         {
             hints.Add(new ToolErrorHint(
                 "search_types",
-                new { query = symbol.TypeName, limit = 10 },
+                new { query = ExtractLastSegment(symbol.TypeName!), limit = 10, contextAlias },
                 "Find the canonical type memberId."));
         }
 
+        var maxCandidates = ResponseFormatter.IsCompact ? 6 : 10;
         var details = new
         {
             input,
+            contextAlias,
             expectedKind,
-            parsed = new
-            {
-                symbol.Prefix,
-                symbol.TypeName,
-                symbol.MemberName
-            },
-            resolvedType,
+            parsed = ResponseFormatter.IsCompact
+                ? null
+                : new
+                {
+                    symbol.Prefix,
+                    symbol.TypeName,
+                    symbol.MemberName
+                },
+            resolvedType = resolvedType == null
+                ? null
+                : ResponseFormatter.IsCompact
+                    ? (object)new { memberId = resolvedType.MemberId, fullName = resolvedType.FullName }
+                    : resolvedType,
             candidates = candidates
                 .GroupBy(candidate => candidate.MemberId, StringComparer.Ordinal)
                 .Select(group => group.First())
-                .Take(10)
+                .Take(maxCandidates)
                 .ToArray()
         };
 
         return new ToolErrorException(code, message, details, hints);
+    }
+
+    private static string ExtractLastSegment(string name)
+    {
+        var idx = name.LastIndexOfAny(['.', '+', ':']);
+        return idx >= 0 && idx < name.Length - 1 ? name[(idx + 1)..] : name;
+    }
+
+    private static int ScoreShortTypeMatch(string typeName, string query)
+    {
+        if (string.Equals(typeName, query, StringComparison.Ordinal))
+            return 0;
+        if (string.Equals(typeName, query, StringComparison.OrdinalIgnoreCase))
+            return 1;
+        if (typeName.StartsWith(query, StringComparison.OrdinalIgnoreCase))
+            return 2;
+        return 3;
+    }
+
+    private static List<MemberSummary> FindTypesByShortName(
+        string shortName,
+        AssemblyContextManager contextManager,
+        MemberResolver memberResolver,
+        int limit)
+    {
+        return contextManager.GetAllTypes()
+            .Where(type => !DecompilerServer.TypeSurfaceComparer.IsCompilerGenerated(type))
+            .Where(type => string.Equals(type.Name, shortName, StringComparison.OrdinalIgnoreCase)
+                || type.Name.Contains(shortName, StringComparison.OrdinalIgnoreCase))
+            .OrderBy(type => string.Equals(type.Name, shortName, StringComparison.Ordinal) ? 0
+                : string.Equals(type.Name, shortName, StringComparison.OrdinalIgnoreCase) ? 1
+                : type.Name.StartsWith(shortName, StringComparison.OrdinalIgnoreCase) ? 2 : 3)
+            .ThenBy(type => type.Name.Length)
+            .ThenBy(type => type.FullName, StringComparer.OrdinalIgnoreCase)
+            .Take(limit)
+            .Select(type => CreateTypeSummary(type, memberResolver))
+            .ToList();
+    }
+
+    private static IEnumerable<MemberSummary> FindInheritedMembers(
+        ITypeDefinition type,
+        string memberName,
+        MemberResolver memberResolver,
+        string? expectedKind)
+    {
+        var normalizedKind = NormalizeKind(expectedKind);
+        var visited = new HashSet<ITypeDefinition>();
+        var queue = new Queue<ITypeDefinition>();
+        foreach (var baseType in type.DirectBaseTypes)
+        {
+            if (baseType.GetDefinition() is { } def && visited.Add(def))
+                queue.Enqueue(def);
+        }
+
+        var results = new List<MemberSummary>();
+        while (queue.Count > 0 && results.Count < 4)
+        {
+            var current = queue.Dequeue();
+            if (current.FullName == "System.Object")
+                continue;
+
+            foreach (var member in GetDirectMembers(current))
+            {
+                if (member.Accessibility == Accessibility.Private)
+                    continue;
+                if (!MatchesKind(member, normalizedKind))
+                    continue;
+                if (string.Equals(member.Name, memberName, StringComparison.OrdinalIgnoreCase))
+                    results.Add(CreateMemberSummary(member, memberResolver));
+            }
+
+            foreach (var nextBase in current.DirectBaseTypes)
+            {
+                if (nextBase.GetDefinition() is { } def && visited.Add(def))
+                    queue.Enqueue(def);
+            }
+        }
+
+        return results;
     }
 
     public static ToolErrorException CreateWrongKindError(
@@ -211,23 +345,31 @@ public static class SymbolResolutionDiagnostics
     {
         var normalizedKind = NormalizeKind(expectedKind);
         var direct = GetDirectMembers(type)
+            .Where(member => !DecompilerServer.TypeSurfaceComparer.IsCompilerGenerated(member))
             .Where(member => MatchesKind(member, normalizedKind))
             .ToArray();
 
-        var directMatches = direct
-            .Where(member => Contains(member.Name, memberName) || Contains(memberName, member.Name) || ShareMeaningfulToken(member.Name, memberName))
+        return direct
+            .OrderBy(member => ScoreNearbyMember(member, memberName))
+            .ThenBy(member => Math.Abs(member.Name.Length - memberName.Length))
+            .ThenBy(member => member.Name, StringComparer.OrdinalIgnoreCase)
+            .Take(10)
             .Select(member => CreateMemberSummary(member, memberResolver));
+    }
 
-        var likelyOverrides = direct
-            .Where(member => member.IsOverride || member.IsVirtual || member.IsAbstract)
-            .Select(member => CreateMemberSummary(member, memberResolver));
-
-        return directMatches
-            .Concat(likelyOverrides)
-            .Concat(direct.Select(member => CreateMemberSummary(member, memberResolver)))
-            .GroupBy(summary => summary.MemberId, StringComparer.Ordinal)
-            .Select(group => group.First())
-            .Take(10);
+    private static int ScoreNearbyMember(IMember member, string query)
+    {
+        if (string.Equals(member.Name, query, StringComparison.OrdinalIgnoreCase))
+            return 0;
+        if (member.Name.StartsWith(query, StringComparison.OrdinalIgnoreCase) || query.StartsWith(member.Name, StringComparison.OrdinalIgnoreCase))
+            return 1;
+        if (Contains(member.Name, query) || Contains(query, member.Name))
+            return 2;
+        if (ShareMeaningfulToken(member.Name, query))
+            return 3;
+        if (member.IsOverride || member.IsVirtual || member.IsAbstract)
+            return 4;
+        return 5;
     }
 
     private static IEnumerable<MemberSummary> FindInterestingMembers(
@@ -440,7 +582,8 @@ public static class SymbolResolutionDiagnostics
             Accessibility = member.Accessibility.ToString(),
             IsStatic = member.IsStatic,
             IsAbstract = member.IsAbstract,
-            IsVirtual = member.IsVirtual
+            IsVirtual = member.IsVirtual,
+            IsOverride = member.IsOverride
         };
     }
 

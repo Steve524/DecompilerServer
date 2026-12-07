@@ -662,7 +662,7 @@ public sealed class DecompilerWorkspace : IDisposable
             ?? AssemblyContextManager.ResolveAssemblyPath(request.GameDir!, request.AssemblyFile);
 
         if (!File.Exists(assemblyPath))
-            throw new FileNotFoundException($"Assembly not found: {assemblyPath}");
+            AssemblyContextManager.ThrowAssemblyNotFound(assemblyPath);
 
         using var stream = new FileStream(
             assemblyPath,
@@ -1044,9 +1044,10 @@ public sealed class DecompilerSession : IDisposable
             AssemblyPath = ContextManager.AssemblyPath!,
             LoadedAtUnix = ToUnixTimeSeconds(ContextManager.LoadedAtUtc),
             TypeCount = ContextManager.TypeCount,
-            MethodCount = ContextManager.GetAllTypes().Sum(type => type.Methods.Count()),
+            MethodCount = ContextManager.MethodCount,
             NamespaceCount = ContextManager.NamespaceCount,
-            IsCurrent = isCurrent
+            IsCurrent = isCurrent,
+            IsReferenceAssembly = ContextManager.IsReferenceAssembly ? true : null
         };
     }
 
@@ -1101,6 +1102,7 @@ public sealed record WorkspaceContextInfo
     public int MethodCount { get; init; }
     public int NamespaceCount { get; init; }
     public bool IsCurrent { get; init; }
+    public bool? IsReferenceAssembly { get; init; }
 }
 
 public sealed record WorkspaceMemoryStats

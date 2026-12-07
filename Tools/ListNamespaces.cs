@@ -34,7 +34,7 @@ public static class ListNamespacesTool
             var sortedNamespaces = namespaces.OrderBy(ns => ns).ToList();
 
             // Apply pagination
-            var startIndex = ParseCursor(cursor);
+            var startIndex = ToolValidation.ParseCursor(cursor);
 
             var pageItems = sortedNamespaces
                 .Skip(startIndex)
@@ -49,17 +49,6 @@ public static class ListNamespacesTool
 
             return result;
         });
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 }
 

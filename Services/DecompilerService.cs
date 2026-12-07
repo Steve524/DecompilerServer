@@ -57,7 +57,8 @@ public class DecompilerService : IDisposable
             includeHeader,
             preparedContent.SourceKind,
             preparedContent.SourcePath,
-            preparedContent.SourceUri);
+            preparedContent.SourceUri,
+            _contextManager.IsReferenceAssembly ? true : null);
     }
 
     /// <summary>
@@ -80,7 +81,7 @@ public class DecompilerService : IDisposable
             .ToArray();
 
         return new SourceSlice(memberId, document.Language, startLine, endLine.Value, document.TotalLines, document.Hash,
-            string.Join('\n', sliceLines), document.SourceKind, document.SourcePath, document.SourceUri);
+            string.Join('\n', sliceLines), document.SourceKind, document.SourcePath, document.SourceUri, document.IsReferenceAssembly);
     }
 
     /// <summary>
@@ -115,15 +116,21 @@ public class DecompilerService : IDisposable
         if (entity == null)
             throw new ArgumentException($"Cannot resolve member: {memberId}");
 
-        string code;
-        lock (_decompileLock)
+        var snippetKey = $"snippet:{_memberResolver.GenerateMemberId(entity)}";
+        var raw = _contentCache.GetOrAdd(snippetKey, _ =>
         {
-            _memberResolver.EnsureOwnedEntity(entity);
-            var decompiler = _contextManager.GetDecompiler();
-            code = NormalizeLineEndings(decompiler.DecompileAsString(new[] { entity.MetadataToken }));
-        }
+            string code;
+            lock (_decompileLock)
+            {
+                _memberResolver.EnsureOwnedEntity(entity);
+                var decompiler = _contextManager.GetDecompiler();
+                code = NormalizeLineEndings(decompiler.DecompileAsString(new[] { entity.MetadataToken }));
+            }
 
-        return includeHeader ? code : StripHeader(code);
+            return new RawSourceContent("C#", code, SourceKinds.Decompiled, null, null);
+        });
+
+        return includeHeader ? raw.Code : StripHeader(raw.Code);
     }
 
     /// <summary>
@@ -430,7 +437,8 @@ public record SourceDocument(
     bool IncludeHeader,
     string SourceKind = SourceKinds.Decompiled,
     string? SourcePath = null,
-    string? SourceUri = null);
+    string? SourceUri = null,
+    bool? IsReferenceAssembly = null);
 
 /// <summary>
 /// Represents a slice of source code
@@ -445,7 +453,8 @@ public record SourceSlice(
     string Code,
     string SourceKind = SourceKinds.Decompiled,
     string? SourcePath = null,
-    string? SourceUri = null);
+    string? SourceUri = null,
+    bool? IsReferenceAssembly = null);
 
 /// <summary>
 /// Cache statistics

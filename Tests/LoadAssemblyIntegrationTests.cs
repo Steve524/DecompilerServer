@@ -49,7 +49,9 @@ public class LoadAssemblyIntegrationTests : IDisposable
         Assert.DoesNotContain("error", result);
         Assert.Contains("mvid", result, StringComparison.OrdinalIgnoreCase);
         Assert.Contains("assemblyPath", result, StringComparison.OrdinalIgnoreCase);
-        Assert.Contains(targetAssemblyPath.Replace("\\", "/"), result.Replace("\\", "/"));
+        using var doc = System.Text.Json.JsonDocument.Parse(result);
+        var resolvedPath = doc.RootElement.GetProperty("data").GetProperty("assemblyPath").GetString();
+        Assert.Equal(Path.GetFullPath(targetAssemblyPath), Path.GetFullPath(resolvedPath!));
     }
 
     [Fact]

@@ -8,7 +8,12 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class CompareContextsTool
 {
-    [McpServerTool(ReadOnly = true), Description("Compare the type surface of two loaded contexts with structured summary output.")]
+    private static readonly BoundedCache<string, CachedContextComparison> ComparisonCache =
+        new(16, 16 * 1024 * 1024, entry => 512L + entry.Items.Count * 160L);
+
+    internal static void ClearCache() => ComparisonCache.Clear();
+
+    [McpServerTool(ReadOnly = true), Description("Compare type surfaces of two loaded contexts (structural, not method bodies).")]
     public static string CompareContexts(
         string leftContextAlias,
         string rightContextAlias,
@@ -27,70 +32,91 @@ public static class CompareContextsTool
             using var left = ToolSessionRouter.GetForContext(leftContextAlias);
             using var right = ToolSessionRouter.GetForContext(rightContextAlias);
 
-            var leftTypes = TypeKeyIndex.Build(
-                GetFilteredTypes(left.ContextManager, namespaceFilter, deep, includeCompilerGenerated),
-                out var leftCollisions);
-            var rightTypes = TypeKeyIndex.Build(
-                GetFilteredTypes(right.ContextManager, namespaceFilter, deep, includeCompilerGenerated),
-                out var rightCollisions);
-
-            var summary = new ContextComparisonSummary
+            var cacheKey = $"{left.ContextManager.LoadId}|{right.ContextManager.LoadId}|{namespaceFilter}|{deep}|{includeUnchanged}|{includeCompilerGenerated}";
+            var computed = ComparisonCache.GetOrAdd(cacheKey, _ =>
             {
-                TotalLeftTypes = leftTypes.Count,
-                TotalRightTypes = rightTypes.Count
-            };
+                var leftTypes = TypeKeyIndex.Build(
+                    GetFilteredTypes(left.ContextManager, namespaceFilter, deep, includeCompilerGenerated),
+                    out var leftCollisions);
+                var rightTypes = TypeKeyIndex.Build(
+                    GetFilteredTypes(right.ContextManager, namespaceFilter, deep, includeCompilerGenerated),
+                    out var rightCollisions);
 
-            var items = new List<ContextTypeDiffItem>();
-            var typeNames = leftTypes.Keys.Union(rightTypes.Keys).OrderBy(name => name, StringComparer.Ordinal);
-
-            foreach (var typeName in typeNames)
-            {
-                leftTypes.TryGetValue(typeName, out var leftType);
-                rightTypes.TryGetValue(typeName, out var rightType);
-
-                var diff = TypeSurfaceComparer.Compare(leftType, rightType, left.MemberResolver, right.MemberResolver);
-                var status = DetermineStatus(diff);
-
-                switch (status)
+                var summary = new ContextComparisonSummary
                 {
-                    case "added":
-                        summary.AddedTypes++;
-                        break;
-                    case "removed":
-                        summary.RemovedTypes++;
-                        break;
-                    case "changed":
-                        summary.ChangedTypes++;
-                        break;
-                    default:
-                        summary.UnchangedTypes++;
-                        break;
+                    TotalLeftTypes = leftTypes.Count,
+                    TotalRightTypes = rightTypes.Count
+                };
+
+                var typeNames = leftTypes.Keys.Union(rightTypes.Keys).OrderBy(name => name, StringComparer.Ordinal).ToArray();
+                var perType = new (string Status, ContextTypeDiffItem? Item)[typeNames.Length];
+
+                Parallel.For(0, typeNames.Length, i =>
+                {
+                    var typeName = typeNames[i];
+                    leftTypes.TryGetValue(typeName, out var leftType);
+                    rightTypes.TryGetValue(typeName, out var rightType);
+
+                    var diff = TypeSurfaceComparer.Compare(leftType, rightType, left.MemberResolver, right.MemberResolver);
+                    var status = DetermineStatus(diff);
+
+                    ContextTypeDiffItem? item = null;
+                    if (includeUnchanged || status != "unchanged")
+                    {
+                        item = new ContextTypeDiffItem
+                        {
+                            Status = status,
+                            TypeName = typeName,
+                            Namespace = leftType?.Namespace ?? rightType?.Namespace ?? string.Empty,
+                            LeftExists = diff.LeftExists,
+                            RightExists = diff.RightExists,
+                            MemberDelta = status == "changed"
+                                ? new TypeMemberDeltaSummary
+                                {
+                                    AddedOrRemovedMembers = diff.AddedMembers.Count + diff.RemovedMembers.Count,
+                                    ChangedMembers = diff.ChangedMembers.Count
+                                }
+                                : null
+                        };
+                    }
+
+                    perType[i] = (status, item);
+                });
+
+                var items = new List<ContextTypeDiffItem>();
+                foreach (var (status, item) in perType)
+                {
+                    switch (status)
+                    {
+                        case "added":
+                            summary.AddedTypes++;
+                            break;
+                        case "removed":
+                            summary.RemovedTypes++;
+                            break;
+                        case "changed":
+                            summary.ChangedTypes++;
+                            break;
+                        default:
+                            summary.UnchangedTypes++;
+                            break;
+                    }
+
+                    if (item != null)
+                        items.Add(item);
                 }
 
-                if (!includeUnchanged && status == "unchanged")
-                    continue;
+                var collisions = leftCollisions.Count + rightCollisions.Count > 0
+                    ? new ContextTypeNameCollisions(leftCollisions, rightCollisions)
+                    : null;
 
-                items.Add(new ContextTypeDiffItem
-                {
-                    Status = status,
-                    TypeName = typeName,
-                    Namespace = leftType?.Namespace ?? rightType?.Namespace ?? string.Empty,
-                    LeftExists = diff.LeftExists,
-                    RightExists = diff.RightExists,
-                    MemberDelta = status == "changed"
-                        ? new TypeMemberDeltaSummary
-                        {
-                            AddedOrRemovedMembers = diff.AddedMembers.Count + diff.RemovedMembers.Count,
-                            ChangedMembers = diff.ChangedMembers.Count
-                        }
-                        : null
-                });
-            }
+                return new CachedContextComparison(summary, items, collisions);
+            });
 
-            var startIndex = ParseCursor(cursor);
+            var startIndex = ToolValidation.ParseCursor(cursor);
 
-            var pagedItems = items.Skip(startIndex).Take(limit).ToList();
-            var hasMore = startIndex + limit < items.Count;
+            var pagedItems = computed.Items.Skip(startIndex).Take(limit).ToList();
+            var hasMore = startIndex + limit < computed.Items.Count;
 
             return new ContextComparisonResult
             {
@@ -101,27 +127,14 @@ public static class CompareContextsTool
                 Deep = deep,
                 IncludeUnchanged = includeUnchanged,
                 IncludeCompilerGenerated = includeCompilerGenerated,
-                Summary = summary,
+                Summary = computed.Summary,
                 Items = pagedItems,
                 HasMore = hasMore,
                 NextCursor = hasMore ? (startIndex + limit).ToString() : null,
-                TotalEstimate = items.Count,
-                TypeNameCollisions = leftCollisions.Count + rightCollisions.Count > 0
-                    ? new ContextTypeNameCollisions(leftCollisions, rightCollisions)
-                    : null
+                TotalEstimate = computed.Items.Count,
+                TypeNameCollisions = computed.Collisions
             };
         });
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 
     private static IEnumerable<ITypeDefinition> GetFilteredTypes(
@@ -162,6 +175,10 @@ public static class CompareContextsTool
             ? "changed"
             : "unchanged";
     }
+    private sealed record CachedContextComparison(
+        ContextComparisonSummary Summary,
+        List<ContextTypeDiffItem> Items,
+        ContextTypeNameCollisions? Collisions);
 }
 
 public sealed record ContextComparisonResult

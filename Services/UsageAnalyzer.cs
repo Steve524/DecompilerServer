@@ -25,22 +25,6 @@ public class UsageAnalyzer
     private readonly object _cacheLock = new();
     private long _cacheVersion = -1;
 
-    private static readonly OpCode[] _singleByteOpCodes = new OpCode[0x100];
-    private static readonly OpCode[] _multiByteOpCodes = new OpCode[0x100];
-
-    static UsageAnalyzer()
-    {
-        foreach (var fi in typeof(OpCodes).GetFields(BindingFlags.Public | BindingFlags.Static))
-        {
-            var op = (OpCode)fi.GetValue(null)!;
-            var value = (ushort)op.Value;
-            if (value < 0x100)
-                _singleByteOpCodes[value] = op;
-            else if ((value & 0xff00) == 0xfe00)
-                _multiByteOpCodes[value & 0xff] = op;
-        }
-    }
-
     public UsageAnalyzer(AssemblyContextManager contextManager, MemberResolver memberResolver)
     {
         _contextManager = contextManager;
@@ -100,24 +84,82 @@ public class UsageAnalyzer
         Interlocked.Increment(ref _referenceIndexBuilds);
         var index = new Dictionary<string, List<UsageReference>>(StringComparer.Ordinal);
         var tokenIds = new Dictionary<int, string?>();
-        foreach (var method in _contextManager.GetAllTypes().SelectMany(type => TypeSurfaceComparer.GetAddressableMembers(type).OfType<IMethod>()))
+        var peFile = _contextManager.GetPEFile();
+        var metadata = peFile.Metadata;
+        var reader = peFile.Reader;
+        var mainMvid = _contextManager.Mvid;
+        var module = _contextManager.GetCompilation().MainModule as ICSharpCode.Decompiler.TypeSystem.MetadataModule;
+
+        foreach (var type in _contextManager.GetAllTypes())
         {
-            var methodId = _memberResolver.GenerateMemberId(method);
-            foreach (var instruction in IlAnalysisService.ReadMethodBody(method, _contextManager).Instructions)
+            var typeFullName = type.FullName;
+            foreach (var method in TypeSurfaceComparer.GetAddressableMembers(type).OfType<IMethod>())
             {
-                var kind = GetCalleeKind(instruction.OpCode);
-                if (kind == null || instruction.OperandToken is not int token)
+                if (method.MetadataToken.IsNil || method.MetadataToken.Kind != HandleKind.MethodDefinition)
                     continue;
-                if (!tokenIds.TryGetValue(token, out var identity))
+
+                var methodDef = metadata.GetMethodDefinition((MethodDefinitionHandle)method.MetadataToken);
+                if (methodDef.RelativeVirtualAddress == 0)
+                    continue;
+
+                var il = reader.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes();
+                if (il == null || il.Length == 0)
+                    continue;
+
+                string? methodId = null;
+                var pos = 0;
+                while (IlAnalysisService.TryReadNextInstruction(il, ref pos, out var offset, out var code, out _, out var token))
                 {
-                    var entity = ResolveEntity(MetadataTokens.EntityHandle(token));
-                    if (entity is IMember member) entity = member.MemberDefinition;
-                    identity = entity != null && !entity.MetadataToken.IsNil ? _memberResolver.GenerateMemberId(entity) : null;
-                    tokenIds[token] = identity;
+                    UsageKind usageKind;
+                    if (code == 0x28 || code == 0x6F) // call / callvirt
+                        usageKind = UsageKind.Call;
+                    else if (code == 0x73) // newobj
+                        usageKind = UsageKind.NewObject;
+                    else if (code == 0x7B || code == 0x7E) // ldfld / ldsfld
+                        usageKind = UsageKind.FieldRead;
+                    else if (code == 0x7D || code == 0x80) // stfld / stsfld
+                        usageKind = UsageKind.FieldWrite;
+                    else
+                        continue;
+
+                    if (!tokenIds.TryGetValue(token, out var identity))
+                    {
+                        var handle = MetadataTokens.EntityHandle(token);
+                        if (mainMvid != null && handle.Kind == HandleKind.MethodDefinition)
+                        {
+                            identity = $"{mainMvid}:{token:X8}:M";
+                        }
+                        else if (mainMvid != null && handle.Kind == HandleKind.FieldDefinition)
+                        {
+                            identity = $"{mainMvid}:{token:X8}:F";
+                        }
+                        else
+                        {
+                            IEntity? entity = null;
+                            if (module != null)
+                            {
+                                try { entity = module.ResolveEntity(handle); } catch { }
+                            }
+                            if (entity is IMember member) entity = member.MemberDefinition;
+                            identity = entity != null && !entity.MetadataToken.IsNil ? _memberResolver.GenerateMemberId(entity) : null;
+                        }
+                        tokenIds[token] = identity;
+                    }
+                    if (identity == null)
+                        continue;
+
+                    methodId ??= _memberResolver.GenerateMemberId(method);
+                    if (!index.TryGetValue(identity, out var sites))
+                        index[identity] = sites = [];
+                    sites.Add(new UsageReference
+                    {
+                        InMember = methodId,
+                        InType = typeFullName,
+                        Kind = usageKind,
+                        Offset = offset,
+                        MemberName = method.Name
+                    });
                 }
-                if (identity == null) continue;
-                if (!index.TryGetValue(identity, out var sites)) index[identity] = sites = [];
-                sites.Add(new UsageReference { InMember = methodId, InType = method.DeclaringType?.FullName ?? "", Kind = Enum.Parse<UsageKind>(kind), Offset = instruction.Offset, MemberName = method.Name });
             }
         }
         return index;
@@ -204,7 +246,8 @@ public class UsageAnalyzer
         if (il == null || il.Length == 0)
             return literals;
 
-        foreach (var (opCode, operand) in ReadInstructions(il))
+        var pos = 0;
+        while (IlAnalysisService.TryReadNextInstruction(il, ref pos, out _, out _, out var opCode, out var operand))
         {
             if (opCode == OpCodes.Ldstr)
             {
@@ -246,20 +289,36 @@ public class UsageAnalyzer
     {
         Interlocked.Increment(ref _literalIndexBuilds);
         var results = new List<StringLiteralReference>();
-        var allTypes = _contextManager.GetAllTypes();
+        var peFile = _contextManager.GetPEFile();
+        var metadata = peFile.Metadata;
+        var reader = peFile.Reader;
 
-        foreach (var type in allTypes)
+        foreach (var type in _contextManager.GetAllTypes())
         {
+            var typeFullName = type.FullName;
             foreach (var method in TypeSurfaceComparer.GetAddressableMembers(type).OfType<IMethod>())
             {
-                var literals = FindStringLiteralsInMethod(method);
-                foreach (var literal in literals)
+                if (method.MetadataToken.IsNil || method.MetadataToken.Kind != HandleKind.MethodDefinition)
+                    continue;
+
+                var methodDef = metadata.GetMethodDefinition((MethodDefinitionHandle)method.MetadataToken);
+                if (methodDef.RelativeVirtualAddress == 0)
+                    continue;
+
+                var il = reader.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes();
+                if (il == null || il.Length == 0)
+                    continue;
+
+                string? methodId = null;
+                var pos = 0;
+                while (IlAnalysisService.TryReadNextInstruction(il, ref pos, out _, out _, out var opCode, out var strToken))
                 {
-                    results.Add(new StringLiteralReference(
-                          literal,
-                          _memberResolver.GenerateMemberId(method),
-                          method.DeclaringType?.FullName ?? "",
-                          null)); // Would need source mapping for line numbers
+                    if (opCode == OpCodes.Ldstr)
+                    {
+                        var value = metadata.GetUserString(MetadataTokens.UserStringHandle(strToken));
+                        methodId ??= _memberResolver.GenerateMemberId(method);
+                        results.Add(new StringLiteralReference(value, methodId, typeFullName, null));
+                    }
                 }
             }
         }
@@ -498,66 +557,6 @@ public class UsageAnalyzer
         }
     }
 
-    private static IEnumerable<(OpCode opCode, int operand)> ReadInstructions(byte[] il)
-    {
-        var pos = 0;
-        while (pos < il.Length)
-        {
-            OpCode opCode;
-            var code = il[pos++];
-            if (code == 0xFE)
-            {
-                opCode = _multiByteOpCodes[il[pos++]];
-            }
-            else
-            {
-                opCode = _singleByteOpCodes[code];
-            }
-
-            int operand = 0;
-            switch (opCode.OperandType)
-            {
-                case OperandType.InlineBrTarget:
-                case OperandType.InlineField:
-                case OperandType.InlineI:
-                case OperandType.InlineMethod:
-                case OperandType.InlineSig:
-                case OperandType.InlineString:
-                case OperandType.InlineTok:
-                case OperandType.InlineType:
-                    operand = BitConverter.ToInt32(il, pos);
-                    pos += 4;
-                    break;
-                case OperandType.ShortInlineBrTarget:
-                case OperandType.ShortInlineI:
-                case OperandType.ShortInlineVar:
-                    operand = il[pos];
-                    pos += 1;
-                    break;
-                case OperandType.InlineVar:
-                    operand = BitConverter.ToUInt16(il, pos);
-                    pos += 2;
-                    break;
-                case OperandType.InlineI8:
-                case OperandType.InlineR:
-                    pos += 8;
-                    break;
-                case OperandType.ShortInlineR:
-                    pos += 4;
-                    break;
-                case OperandType.InlineSwitch:
-                    var count = BitConverter.ToInt32(il, pos);
-                    pos += 4 + 4 * count;
-                    break;
-                case OperandType.InlineNone:
-                default:
-                    break;
-            }
-
-            yield return (opCode, operand);
-        }
-    }
-
     private bool MatchesStringQuery(string text, string query, bool regex)
     {
         if (string.IsNullOrEmpty(query))
@@ -601,7 +600,7 @@ public class UsageAnalyzer
     internal static AnalysisPage<T> Page<T>(IReadOnlyList<T> items, int limit, string? cursor)
     {
         var normalizedLimit = limit <= 0 ? 100 : Math.Min(limit, 100);
-        var startIndex = ParseCursor(cursor);
+        var startIndex = ToolValidation.ParseCursor(cursor);
 
         var pageItems = items.Skip(startIndex).Take(normalizedLimit).ToList();
         var hasMore = startIndex + normalizedLimit < items.Count;
@@ -610,17 +609,6 @@ public class UsageAnalyzer
             hasMore,
             hasMore ? (startIndex + normalizedLimit).ToString() : null,
             items.Count);
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 }
 

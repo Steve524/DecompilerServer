@@ -7,7 +7,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class ListContextsTool
 {
-    [McpServerTool(ReadOnly = true), Description("List resident contexts and the current alias. Set includeRegistered for a filtered, paged list of deferred aliases; use status for readiness.")]
+    [McpServerTool(ReadOnly = true), Description("List resident contexts and current alias (includeRegistered=true pages deferred aliases).")]
     public static string ListContexts(bool? includeRegistered = null, int limit = 50, string? cursor = null, string? filter = null)
     {
         return ResponseFormatter.TryExecute(() =>

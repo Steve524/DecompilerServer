@@ -7,7 +7,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class LoadAssemblyTool
 {
-    [McpServerTool(ReadOnly = false), Description("Load any .NET assembly for decompilation and analysis. Use 'gameDir' for Unity projects with automatic path detection, or 'assemblyPath' for direct assembly loading.")]
+    [McpServerTool(ReadOnly = false), Description("Load a .NET assembly via assemblyPath or Unity gameDir.")]
     public static string LoadAssembly(
         string? gameDir = null,
         string? assemblyPath = null,
@@ -43,7 +43,8 @@ public static class LoadAssemblyTool
                     MethodCount = loadedContext.MethodCount,
                     NamespaceCount = loadedContext.NamespaceCount,
                     Warmed = rebuildIndex,
-                    IsCurrent = loadedContext.IsCurrent
+                    IsCurrent = loadedContext.IsCurrent,
+                    IsReferenceAssembly = loadedContext.IsReferenceAssembly
                 };
             }
 
@@ -89,20 +90,14 @@ public static class LoadAssemblyTool
                 Mvid = contextManager.Mvid!,
                 AssemblyPath = contextManager.AssemblyPath!,
                 TypeCount = contextManager.TypeCount,
-                MethodCount = EstimateMethodCount(contextManager),
+                MethodCount = contextManager.MethodCount,
                 NamespaceCount = contextManager.NamespaceCount,
                 Warmed = rebuildIndex,
-                IsCurrent = true
+                IsCurrent = true,
+                IsReferenceAssembly = contextManager.IsReferenceAssembly ? true : null
             };
 
             return assemblyInfo;
         });
-    }
-
-    private static int EstimateMethodCount(AssemblyContextManager contextManager)
-    {
-        // Quick estimate without building full index
-        var types = contextManager.GetAllTypes();
-        return types.Sum(t => t.Methods.Count());
     }
 }

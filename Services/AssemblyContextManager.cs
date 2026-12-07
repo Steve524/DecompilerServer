@@ -18,20 +18,23 @@ public class AssemblyContextManager : IDisposable
 {
     private const PEStreamOptions AssemblyLoadOptions = PEStreamOptions.PrefetchEntireImage;
 
+    private static long s_nextLoadId;
+
     private PEFile? _peFile;
-    private ICompilation? _compilation;
+    private DecompilerTypeSystem? _compilation;
     private CSharpDecompiler? _decompiler;
     private DecompilerSettings? _settings;
     private OwnedAssemblyResolver? _resolver;
     private bool _disposed;
     private long _contextVersion;
+    private long _loadId;
     private readonly ReaderWriterLockSlim _lock = new();
 
     // Lazy indexes - built on-demand and cached
     private Lazy<ConcurrentDictionary<string, ITypeDefinition>> _typeByNameIndex = null!;
     private Lazy<ConcurrentDictionary<string, List<ITypeDefinition>>> _typesByNamespaceIndex = null!;
-    private Lazy<ConcurrentDictionary<string, IEntity>> _memberByIdIndex = null!;
     private Lazy<HashSet<string>> _namespacesIndex = null!;
+    private volatile bool _memberIndexWarmed;
 
     public AssemblyContextManager()
     {
@@ -42,86 +45,34 @@ public class AssemblyContextManager : IDisposable
     {
         _typeByNameIndex = new Lazy<ConcurrentDictionary<string, ITypeDefinition>>(BuildTypeByNameIndex);
         _typesByNamespaceIndex = new Lazy<ConcurrentDictionary<string, List<ITypeDefinition>>>(BuildTypesByNamespaceIndex);
-        _memberByIdIndex = new Lazy<ConcurrentDictionary<string, IEntity>>(BuildMemberByIdIndex);
         _namespacesIndex = new Lazy<HashSet<string>>(BuildNamespacesIndex);
+        _memberIndexWarmed = false;
     }
 
     internal long DependencyImageBytes => _resolver?.ResolvedImageBytes ?? 0;
 
     public bool IsLoaded => _peFile != null && _compilation != null && _decompiler != null;
+    public bool IsReferenceAssembly { get; private set; }
     public string? AssemblyPath { get; private set; }
     public string? Mvid { get; private set; }
     public DateTime? LoadedAtUtc { get; private set; }
     public long ContextVersion => Interlocked.Read(ref _contextVersion);
+    internal long LoadId => Interlocked.Read(ref _loadId);
 
     // Basic statistics with enhanced caching awareness
-    public int TypeCount => _compilation?.MainModule.TypeDefinitions.Count() ?? 0;
+    public int TypeCount => _peFile?.Metadata.TypeDefinitions.Count ?? 0;
+    public int MethodCount => _peFile?.Metadata.MethodDefinitions.Count ?? 0;
     public int NamespaceCount => IsLoaded ? _namespacesIndex.Value.Count : 0;
     public bool TypeIndexReady => _typeByNameIndex.IsValueCreated;
     public bool NamespaceIndexReady => _typesByNamespaceIndex.IsValueCreated;
-    public bool MemberIndexReady => _memberByIdIndex.IsValueCreated;
+    public bool MemberIndexReady => _memberIndexWarmed;
 
     /// <summary>
     /// Load an assembly directly by file path and initialize the decompilation context
     /// </summary>
     public void LoadAssemblyDirect(string assemblyPath, string[]? additionalSearchDirs = null)
     {
-        if (_disposed) throw new ObjectDisposedException(nameof(AssemblyContextManager));
-
-        _lock.EnterWriteLock();
-        try
-        {
-            // Dispose existing context and reset lazy indexes
-            DisposeContext();
-
-            if (!File.Exists(assemblyPath))
-                throw new FileNotFoundException($"Assembly not found: {assemblyPath}");
-
-            // Create resolver and add search directories
-            _resolver = new OwnedAssemblyResolver(assemblyPath);
-
-            // Add the assembly's directory as a search path
-            var assemblyDir = Path.GetDirectoryName(assemblyPath);
-            if (assemblyDir != null && Directory.Exists(assemblyDir))
-                _resolver.AddSearchDirectory(assemblyDir);
-
-            // Add additional search directories
-            if (additionalSearchDirs != null)
-            {
-                foreach (var dir in additionalSearchDirs)
-                {
-                    if (Directory.Exists(dir))
-                        _resolver.AddSearchDirectory(dir);
-                }
-            }
-
-            // Prefetch the image so the source DLL is not kept locked while loaded.
-            _peFile = CreatePEFile(assemblyPath);
-
-            // Create TypeSystem
-            _compilation = new DecompilerTypeSystem(_peFile, _resolver);
-
-            // Create decompiler with enhanced settings
-            var settings = CreateDefaultDecompilerSettings();
-            _settings = CloneSettings(settings);
-            _decompiler = new CSharpDecompiler(_peFile, _resolver, settings);
-
-            // Extract MVID
-            var moduleDef = _peFile.Metadata.GetModuleDefinition();
-            Mvid = _peFile.Metadata.GetGuid(moduleDef.Mvid).ToString("N");
-
-            AssemblyPath = assemblyPath;
-            LoadedAtUtc = DateTime.UtcNow;
-        }
-        catch
-        {
-            DisposeContext();
-            throw;
-        }
-        finally
-        {
-            _lock.ExitWriteLock();
-        }
+        LoadAssemblyCore(assemblyPath, unityGameDir: null, additionalSearchDirs);
     }
 
     /// <summary>
@@ -129,27 +80,35 @@ public class AssemblyContextManager : IDisposable
     /// </summary>
     public void LoadAssembly(string gameDir, string assemblyFile = "Assembly-CSharp.dll", string[]? additionalSearchDirs = null)
     {
+        var assemblyPath = ResolveAssemblyPath(gameDir, assemblyFile);
+        LoadAssemblyCore(assemblyPath, unityGameDir: gameDir, additionalSearchDirs);
+    }
+
+    private void LoadAssemblyCore(string assemblyPath, string? unityGameDir, string[]? additionalSearchDirs)
+    {
         if (_disposed) throw new ObjectDisposedException(nameof(AssemblyContextManager));
 
         _lock.EnterWriteLock();
         try
         {
-            // Dispose existing context and reset lazy indexes
             DisposeContext();
 
-            // Auto-detect Assembly-CSharp.dll if gameDir provided without specific file
-            var assemblyPath = ResolveAssemblyPath(gameDir, assemblyFile);
-
             if (!File.Exists(assemblyPath))
-                throw new FileNotFoundException($"Assembly not found: {assemblyPath}");
+            {
+                ThrowAssemblyNotFound(assemblyPath);
+            }
 
-            // Create resolver and add search directories
             _resolver = new OwnedAssemblyResolver(assemblyPath);
 
-            // Add standard Unity search paths
-            AddUnitySearchPaths(_resolver, gameDir);
+            var assemblyDir = Path.GetDirectoryName(assemblyPath);
+            if (assemblyDir != null && Directory.Exists(assemblyDir))
+                _resolver.AddSearchDirectory(assemblyDir);
 
-            // Add additional search directories
+            if (unityGameDir != null)
+            {
+                AddUnitySearchPaths(_resolver, unityGameDir);
+            }
+
             if (additionalSearchDirs != null)
             {
                 foreach (var dir in additionalSearchDirs)
@@ -162,20 +121,19 @@ public class AssemblyContextManager : IDisposable
             // Prefetch the image so the source DLL is not kept locked while loaded.
             _peFile = CreatePEFile(assemblyPath);
 
-            // Create TypeSystem
+            // Share a single DecompilerTypeSystem between analysis and CSharpDecompiler.
             _compilation = new DecompilerTypeSystem(_peFile, _resolver);
 
-            // Create decompiler with enhanced settings
             var settings = CreateDefaultDecompilerSettings();
             _settings = CloneSettings(settings);
-            _decompiler = new CSharpDecompiler(_peFile, _resolver, settings);
+            _decompiler = new CSharpDecompiler(_compilation, settings);
 
-            // Extract MVID
             var moduleDef = _peFile.Metadata.GetModuleDefinition();
             Mvid = _peFile.Metadata.GetGuid(moduleDef.Mvid).ToString("N");
-
+            IsReferenceAssembly = DetectReferenceAssembly(_peFile);
             AssemblyPath = assemblyPath;
             LoadedAtUtc = DateTime.UtcNow;
+            Interlocked.Exchange(ref _loadId, Interlocked.Increment(ref s_nextLoadId));
         }
         catch
         {
@@ -186,6 +144,101 @@ public class AssemblyContextManager : IDisposable
         {
             _lock.ExitWriteLock();
         }
+    }
+
+    internal static void ThrowAssemblyNotFound(string assemblyPath)
+    {
+        var altHint = TryFindRootAssemblyFallback(assemblyPath);
+        if (altHint != null)
+        {
+            throw new ToolErrorException(
+                "file_not_found",
+                $"Assembly not found: {assemblyPath}",
+                new { assemblyPath, suggestedPath = altHint },
+                [new ToolErrorHint("load_assembly", new { assemblyPath = altHint }, "Found assembly in the parent game root directory instead of the Managed subdirectory.")]);
+        }
+
+        throw new FileNotFoundException($"Assembly not found: {assemblyPath}");
+    }
+
+    private static string? TryFindRootAssemblyFallback(string assemblyPath)
+    {
+        try
+        {
+            var fileName = Path.GetFileName(assemblyPath);
+            if (!string.Equals(fileName, "Assembly-CSharp.dll", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var dir = Path.GetDirectoryName(assemblyPath);
+            if (dir == null || !string.Equals(Path.GetFileName(dir), "Managed", StringComparison.OrdinalIgnoreCase))
+                return null;
+
+            var dataDir = Path.GetDirectoryName(dir);
+            var gameRoot = dataDir != null ? Path.GetDirectoryName(dataDir) : null;
+            if (gameRoot == null)
+                return null;
+
+            var candidate = Path.Combine(gameRoot, fileName);
+            return File.Exists(candidate) ? candidate : null;
+        }
+        catch
+        {
+            return null;
+        }
+    }
+
+    private static bool DetectReferenceAssembly(PEFile peFile)
+    {
+        var metadata = peFile.Metadata;
+        if (!metadata.IsAssembly)
+            return false;
+
+        foreach (var attrHandle in metadata.GetAssemblyDefinition().GetCustomAttributes())
+        {
+            var attr = metadata.GetCustomAttribute(attrHandle);
+            string? typeName = null;
+            string? typeNs = null;
+            if (attr.Constructor.Kind == HandleKind.MemberReference)
+            {
+                var memberRef = metadata.GetMemberReference((MemberReferenceHandle)attr.Constructor);
+                if (memberRef.Parent.Kind == HandleKind.TypeReference)
+                {
+                    var typeRef = metadata.GetTypeReference((TypeReferenceHandle)memberRef.Parent);
+                    typeName = metadata.GetString(typeRef.Name);
+                    typeNs = metadata.GetString(typeRef.Namespace);
+                }
+            }
+            else if (attr.Constructor.Kind == HandleKind.MethodDefinition)
+            {
+                var methodDef = metadata.GetMethodDefinition((MethodDefinitionHandle)attr.Constructor);
+                var typeDef = metadata.GetTypeDefinition(methodDef.GetDeclaringType());
+                typeName = metadata.GetString(typeDef.Name);
+                typeNs = metadata.GetString(typeDef.Namespace);
+            }
+
+            if (typeName == "ReferenceAssemblyAttribute" && typeNs == "System.Runtime.CompilerServices")
+                return true;
+        }
+
+        // Also detect stripped reference DLLs (e.g., Krafs.Rimworld.Ref) where all concrete managed methods have RVA == 0.
+        // Returns false immediately on the very first non-zero RVA (O(1) on normal assemblies).
+        var checkedManagedMethods = 0;
+        foreach (var methodHandle in metadata.MethodDefinitions)
+        {
+            var methodDef = metadata.GetMethodDefinition(methodHandle);
+            if ((methodDef.Attributes & (System.Reflection.MethodAttributes.Abstract | System.Reflection.MethodAttributes.PinvokeImpl)) != 0)
+                continue;
+            var codeType = methodDef.ImplAttributes & System.Reflection.MethodImplAttributes.CodeTypeMask;
+            if (codeType != System.Reflection.MethodImplAttributes.IL)
+                continue;
+            if ((methodDef.ImplAttributes & System.Reflection.MethodImplAttributes.InternalCall) != 0)
+                continue;
+            if (methodDef.RelativeVirtualAddress != 0)
+                return false;
+            checkedManagedMethods++;
+        }
+
+        return checkedManagedMethods > 0;
     }
 
     /// <summary>
@@ -293,12 +346,39 @@ public class AssemblyContextManager : IDisposable
     }
 
     /// <summary>
-    /// Find member by ID (cached)
+    /// Find member by canonical ID in O(1) directly via PE metadata token tables.
     /// </summary>
     public IEntity? FindMemberById(string memberId)
     {
-        if (!IsLoaded) return null;
-        return _memberByIdIndex.Value.TryGetValue(memberId, out var member) ? member : null;
+        if (!IsLoaded || string.IsNullOrEmpty(memberId) || memberId.Length != 43 || memberId[32] != ':' || memberId[41] != ':')
+            return null;
+
+        var currentMvid = Mvid;
+        if (currentMvid == null || !memberId.AsSpan(0, 32).Equals(currentMvid.AsSpan(), StringComparison.OrdinalIgnoreCase))
+            return null;
+
+        if (!int.TryParse(memberId.AsSpan(33, 8), System.Globalization.NumberStyles.AllowHexSpecifier, null, out var token) || token == 0)
+            return null;
+
+        var kind = memberId[42];
+        var module = _compilation!.MainModule;
+        try
+        {
+            var handle = MetadataTokens.EntityHandle(token);
+            return kind switch
+            {
+                'T' when handle.Kind == HandleKind.TypeDefinition => module.GetDefinition((TypeDefinitionHandle)handle),
+                'M' when handle.Kind == HandleKind.MethodDefinition => module.GetDefinition((MethodDefinitionHandle)handle),
+                'F' when handle.Kind == HandleKind.FieldDefinition => module.GetDefinition((FieldDefinitionHandle)handle),
+                'P' when handle.Kind == HandleKind.PropertyDefinition => module.GetDefinition((PropertyDefinitionHandle)handle),
+                'E' when handle.Kind == HandleKind.EventDefinition => module.GetDefinition((EventDefinitionHandle)handle),
+                _ => null
+            };
+        }
+        catch
+        {
+            return null;
+        }
     }
 
     /// <summary>
@@ -308,11 +388,11 @@ public class AssemblyContextManager : IDisposable
     {
         if (!IsLoaded) return;
 
-        // Force creation of all lazy indexes
+        // Force creation of lazy type and namespace indexes; member token lookup is O(1) via metadata tables.
         _ = _typeByNameIndex.Value;
         _ = _typesByNamespaceIndex.Value;
-        _ = _memberByIdIndex.Value;
         _ = _namespacesIndex.Value;
+        _memberIndexWarmed = true;
     }
 
     /// <summary>
@@ -320,13 +400,20 @@ public class AssemblyContextManager : IDisposable
     /// </summary>
     public IndexStats GetIndexStats()
     {
+        var indexedMembers = 0;
+        if (MemberIndexReady && _peFile != null)
+        {
+            var md = _peFile.Metadata;
+            indexedMembers = TypeCount + md.MethodDefinitions.Count + md.FieldDefinitions.Count + md.PropertyDefinitions.Count + md.EventDefinitions.Count;
+        }
+
         return new IndexStats(
             TypeIndexReady,
             NamespaceIndexReady,
             MemberIndexReady,
             TypeCount,
             NamespaceCount,
-            MemberIndexReady ? _memberByIdIndex.Value.Count : 0);
+            indexedMembers);
     }
 
     /// <summary>
@@ -340,8 +427,9 @@ public class AssemblyContextManager : IDisposable
             if (!IsLoaded) return;
             var settingsSnapshot = CloneSettings(settings);
             _settings = CloneSettings(settingsSnapshot);
-            _decompiler = new CSharpDecompiler(_peFile!, _resolver!, settingsSnapshot);
+            _decompiler = new CSharpDecompiler(_compilation!, settingsSnapshot);
             Interlocked.Increment(ref _contextVersion);
+            Interlocked.Exchange(ref _loadId, Interlocked.Increment(ref s_nextLoadId));
         }
         finally
         {
@@ -384,31 +472,31 @@ public class AssemblyContextManager : IDisposable
         var unityDataPatterns = new[]
         {
             // Standard Unity patterns
-            "Managed",
-            "Data/Managed",
-            $"{gameBaseName}_Data/Managed",
-            
+            new[] { "Managed" },
+            new[] { "Data", "Managed" },
+            new[] { $"{gameBaseName}_Data", "Managed" },
+
             // Platform-specific Unity patterns
-            $"{gameBaseName}Win64_Data/Managed",
-            $"{gameBaseName}Win32_Data/Managed",
-            $"{gameBaseName}Linux_Data/Managed",
-            $"{gameBaseName}Mac_Data/Managed",
-            
+            new[] { $"{gameBaseName}Win64_Data", "Managed" },
+            new[] { $"{gameBaseName}Win32_Data", "Managed" },
+            new[] { $"{gameBaseName}Linux_Data", "Managed" },
+            new[] { $"{gameBaseName}Mac_Data", "Managed" },
+
             // Alternative Unity patterns
-            $"{gameBaseName}x64_Data/Managed",
-            $"{gameBaseName}x86_Data/Managed",
-            
+            new[] { $"{gameBaseName}x64_Data", "Managed" },
+            new[] { $"{gameBaseName}x86_Data", "Managed" },
+
             // Unity standalone builds (macOS)
-            "Contents/Resources/Data/Managed",
-            
+            new[] { "Contents", "Resources", "Data", "Managed" },
+
             // UWP builds
-            "Package/Managed"
+            new[] { "Package", "Managed" }
         };
 
         // Try all Unity path patterns
-        foreach (var pattern in unityDataPatterns)
+        foreach (var segments in unityDataPatterns)
         {
-            var path = Path.Combine(gameDir, pattern, assemblyFile);
+            var path = Path.Combine(new[] { gameDir }.Concat(segments).Append(assemblyFile).ToArray());
             if (File.Exists(path))
                 return path;
         }
@@ -445,39 +533,6 @@ public class AssemblyContextManager : IDisposable
         return index;
     }
 
-    private ConcurrentDictionary<string, IEntity> BuildMemberByIdIndex()
-    {
-        var index = new ConcurrentDictionary<string, IEntity>();
-        if (!IsLoaded) return index;
-
-        var mvid = Mvid!;
-        if (mvid.Contains('-'))
-            mvid = Guid.Parse(mvid).ToString("N");
-
-        foreach (var type in _compilation!.MainModule.TypeDefinitions)
-        {
-            index.TryAdd($"{mvid}:{MetadataTokens.GetToken(type.MetadataToken):X8}:T", type);
-
-            foreach (var method in TypeSurfaceComparer.GetAddressableMembers(type).OfType<IMethod>())
-            {
-                index.TryAdd($"{mvid}:{MetadataTokens.GetToken(method.MetadataToken):X8}:M", method);
-            }
-            foreach (var field in type.Fields)
-            {
-                index.TryAdd($"{mvid}:{MetadataTokens.GetToken(field.MetadataToken):X8}:F", field);
-            }
-            foreach (var property in type.Properties)
-            {
-                index.TryAdd($"{mvid}:{MetadataTokens.GetToken(property.MetadataToken):X8}:P", property);
-            }
-            foreach (var evt in type.Events)
-            {
-                index.TryAdd($"{mvid}:{MetadataTokens.GetToken(evt.MetadataToken):X8}:E", evt);
-            }
-        }
-        return index;
-    }
-
     private HashSet<string> BuildNamespacesIndex()
     {
         if (!IsLoaded) return new HashSet<string>();
@@ -495,33 +550,33 @@ public class AssemblyContextManager : IDisposable
         var unityDataPatterns = new[]
         {
             // Standard Unity patterns
-            "Managed",
-            "MonoBleedingEdge/lib/mono/4.0",
-            "Data/Managed",
-            "Data/MonoBleedingEdge/lib/mono/4.0",
-            $"{gameBaseName}_Data/Managed",
-            
+            new[] { "Managed" },
+            new[] { "MonoBleedingEdge", "lib", "mono", "4.0" },
+            new[] { "Data", "Managed" },
+            new[] { "Data", "MonoBleedingEdge", "lib", "mono", "4.0" },
+            new[] { $"{gameBaseName}_Data", "Managed" },
+
             // Platform-specific Unity patterns
-            $"{gameBaseName}Win64_Data/Managed",
-            $"{gameBaseName}Win32_Data/Managed",
-            $"{gameBaseName}Linux_Data/Managed",
-            $"{gameBaseName}Mac_Data/Managed",
-            
+            new[] { $"{gameBaseName}Win64_Data", "Managed" },
+            new[] { $"{gameBaseName}Win32_Data", "Managed" },
+            new[] { $"{gameBaseName}Linux_Data", "Managed" },
+            new[] { $"{gameBaseName}Mac_Data", "Managed" },
+
             // Alternative Unity patterns
-            $"{gameBaseName}x64_Data/Managed",
-            $"{gameBaseName}x86_Data/Managed",
-            
+            new[] { $"{gameBaseName}x64_Data", "Managed" },
+            new[] { $"{gameBaseName}x86_Data", "Managed" },
+
             // Unity standalone builds (macOS)
-            "Contents/Resources/Data/Managed",
-            
+            new[] { "Contents", "Resources", "Data", "Managed" },
+
             // UWP builds
-            "Package/Managed"
+            new[] { "Package", "Managed" }
         };
 
         // Add all existing Unity search directories
-        foreach (var pattern in unityDataPatterns)
+        foreach (var segments in unityDataPatterns)
         {
-            var path = Path.Combine(gameDir, pattern);
+            var path = Path.Combine(new[] { gameDir }.Concat(segments).ToArray());
             if (Directory.Exists(path))
                 resolver.AddSearchDirectory(path);
         }
@@ -578,6 +633,7 @@ public class AssemblyContextManager : IDisposable
         _resolver = null;
         AssemblyPath = null;
         Mvid = null;
+        IsReferenceAssembly = false;
         LoadedAtUtc = null;
 
         // Recreate lazy indexes to reset them

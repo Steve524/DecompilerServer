@@ -26,6 +26,7 @@ public static class ClearCachesTool
                     memberResolver.ClearCache();
                     usageAnalyzer.ClearCache();
                     session.SearchService.ClearSearchCache();
+                    CompareContextsTool.ClearCache();
                     clearedItems.AddRange(new[] { "source", "resolutions", "usage" });
                     break;
 

@@ -8,7 +8,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class SearchSymbolsTool
 {
-    [McpServerTool(ReadOnly = true), Description("Search types and members together from fragments. For fully-qualified stale guesses, prefer resolve_member_id; this tool still returns a type/member fallback when Type.MissingMember resolves the type.")]
+    [McpServerTool(ReadOnly = true), Description("Search types and members from name fragments (falls back to direct members if Type.MissingMember resolves the type).")]
     public static string SearchSymbols(
         string query,
         string? kind = null,
@@ -34,37 +34,53 @@ public static class SearchSymbolsTool
             var normalizedLimit = MemberSummaryModes.ClampLimit(limit, 50);
             var parsedMode = MemberSummaryModes.Parse(mode, MemberSummaryMode.Discovery);
             var normalizedKind = NormalizeKind(kind);
-            var items = new List<MemberSummary>();
+            var matchedEntries = new List<SymbolIndexEntry>();
             object? diagnostic = null;
+            var hasQuery = !string.IsNullOrWhiteSpace(query);
+            var checkColon = hasQuery && query.Contains(':');
 
             foreach (var entry in session.SearchService.GetSymbolIndex())
             {
                 if (!includeCompilerGenerated && entry.IsGenerated) continue;
-                if (!string.IsNullOrWhiteSpace(namespaceFilter) && !(entry.Summary.Namespace ?? "").StartsWith(namespaceFilter, StringComparison.OrdinalIgnoreCase)) continue;
+                if (!string.IsNullOrWhiteSpace(namespaceFilter) && !(entry.Namespace ?? "").StartsWith(namespaceFilter, StringComparison.OrdinalIgnoreCase)) continue;
                 if (entry.Entity is ITypeDefinition type)
                 {
                     if (includeTypes && (normalizedKind == null || normalizedKind == "type") && SymbolResolutionDiagnostics.MatchesType(type, query))
-                        items.Add(entry.Summary);
+                        matchedEntries.Add(entry);
                 }
                 else if (entry.Entity is IMember member && includeMembers && normalizedKind != "type")
                 {
                     if (!MatchesKind(member, normalizedKind)) continue;
                     if (!string.IsNullOrWhiteSpace(declaringTypeFilter) && !MatchesDeclaringType(member, declaringTypeFilter)) continue;
-                    var summary = entry.Summary;
-                    if (string.IsNullOrWhiteSpace(query) || summary.Name.Contains(query, StringComparison.OrdinalIgnoreCase) || summary.FullName.Contains(query, StringComparison.OrdinalIgnoreCase)
-                        || summary.Signature.Contains(query, StringComparison.OrdinalIgnoreCase) || (summary.DeclaringType + ":" + summary.Name).Contains(query, StringComparison.OrdinalIgnoreCase))
-                        items.Add(summary);
+                    if (!hasQuery
+                        || entry.Name.Contains(query, StringComparison.OrdinalIgnoreCase)
+                        || entry.FullName.Contains(query, StringComparison.OrdinalIgnoreCase)
+                        || (checkColon && (entry.DeclaringType + ":" + entry.Name).Contains(query, StringComparison.OrdinalIgnoreCase))
+                        || MemberResolver.FormatFastSignature(member).Contains(query, StringComparison.OrdinalIgnoreCase))
+                        matchedEntries.Add(entry);
                 }
             }
 
-            var ordered = items
-                .GroupBy(item => item.MemberId, StringComparer.Ordinal)
-                .Select(group => group.First())
-                .OrderBy(item => Rank(item, query))
-                .ThenBy(item => item.FullName, StringComparer.OrdinalIgnoreCase)
-                .ToList();
+            List<MemberSummary> pageItems;
+            int totalCount;
+            var startIndex = ToolValidation.ParseCursor(cursor);
 
-            if (ordered.Count == 0)
+            if (matchedEntries.Count > 0)
+            {
+                var orderedEntries = matchedEntries
+                    .OrderBy(entry => RankEntry(entry, query))
+                    .ThenBy(entry => entry.FullName, StringComparer.OrdinalIgnoreCase)
+                    .ToList();
+                totalCount = orderedEntries.Count;
+                pageItems = orderedEntries
+                    .Skip(startIndex)
+                    .Take(normalizedLimit)
+                    .Select(entry => entry.Entity is ITypeDefinition t
+                        ? SymbolResolutionDiagnostics.CreateTypeSummary(t, memberResolver)
+                        : SymbolResolutionDiagnostics.CreateMemberSummary((IMember)entry.Entity, memberResolver))
+                    .ToList();
+            }
+            else
             {
                 var fallback = TryBuildResolvedTypeFallback(
                     query,
@@ -77,25 +93,29 @@ public static class SearchSymbolsTool
 
                 if (fallback != null)
                 {
-                    ordered = fallback.Items
+                    var ordered = fallback.Items
                         .GroupBy(item => item.MemberId, StringComparer.Ordinal)
                         .Select(group => group.First())
                         .OrderBy(item => Rank(item, query))
                         .ThenBy(item => item.FullName, StringComparer.OrdinalIgnoreCase)
                         .ToList();
                     diagnostic = fallback.Diagnostic;
+                    totalCount = ordered.Count;
+                    pageItems = ordered.Skip(startIndex).Take(normalizedLimit).ToList();
+                }
+                else
+                {
+                    totalCount = 0;
+                    pageItems = new List<MemberSummary>();
                 }
             }
 
-            var startIndex = ParseCursor(cursor);
-
-            var pageItems = ordered.Skip(startIndex).Take(normalizedLimit).ToList();
-            var hasMore = startIndex + normalizedLimit < ordered.Count;
+            var hasMore = startIndex + normalizedLimit < totalCount;
             var result = new SearchResult<MemberSummary>(
                 pageItems,
                 hasMore,
                 hasMore ? (startIndex + normalizedLimit).ToString() : null,
-                ordered.Count);
+                totalCount);
 
             var projected = MemberSummaryModes.Project(result, parsedMode);
             if (diagnostic == null)
@@ -110,17 +130,6 @@ public static class SearchSymbolsTool
                 diagnostic
             };
         });
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 
     private static string? NormalizeKind(string? kind)
@@ -166,6 +175,32 @@ public static class SearchSymbolsTool
             || string.Equals(declaringType.ReflectionName, declaringTypeFilter, StringComparison.OrdinalIgnoreCase)
             || declaringType.FullName.EndsWith("." + declaringTypeFilter, StringComparison.OrdinalIgnoreCase)
             || declaringType.ReflectionName.EndsWith("+" + declaringTypeFilter, StringComparison.OrdinalIgnoreCase);
+    }
+
+    private static int RankEntry(SymbolIndexEntry entry, string query)
+    {
+        if (string.IsNullOrWhiteSpace(query))
+            return 100;
+
+        var penalty = entry.IsGenerated ? 100 : 0;
+
+        if (string.Equals(entry.FullName, query, StringComparison.OrdinalIgnoreCase))
+            return penalty;
+
+        if (string.Equals(entry.Name, query, StringComparison.OrdinalIgnoreCase))
+            return penalty + 1;
+
+        if (entry.FullName.EndsWith("." + query, StringComparison.OrdinalIgnoreCase)
+            || entry.FullName.EndsWith(":" + query, StringComparison.OrdinalIgnoreCase))
+            return penalty + 2;
+
+        if (!string.IsNullOrWhiteSpace(entry.DeclaringType)
+            && (string.Equals(entry.DeclaringType, query, StringComparison.OrdinalIgnoreCase)
+                || entry.DeclaringType.EndsWith("." + query, StringComparison.OrdinalIgnoreCase)
+                || entry.DeclaringType.EndsWith("+" + query, StringComparison.OrdinalIgnoreCase)))
+            return penalty + 3;
+
+        return penalty + 10;
     }
 
     private static int Rank(MemberSummary summary, string query)

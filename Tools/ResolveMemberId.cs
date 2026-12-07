@@ -55,7 +55,8 @@ public static class ResolveMemberIdTool
                     Accessibility = member.Accessibility.ToString(),
                     IsStatic = member.IsStatic,
                     IsAbstract = member.IsAbstract,
-                    IsVirtual = member.IsVirtual
+                    IsVirtual = member.IsVirtual,
+                    IsOverride = member.IsOverride
                 };
             }
             else

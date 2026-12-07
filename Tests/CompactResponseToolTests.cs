@@ -121,10 +121,20 @@ public sealed class CompactResponseToolTests : ServiceTestBase, IDisposable
         var candidates = error.GetProperty("details").GetProperty("candidates").EnumerateArray().ToArray();
         var originalCandidates = originalError.GetProperty("details").GetProperty("candidates").EnumerateArray().ToArray();
         Assert.NotEmpty(candidates);
-        Assert.Equal(originalCandidates.Length, candidates.Length);
+        Assert.True(candidates.Length <= 6 && candidates.Length <= originalCandidates.Length);
         for (var index = 0; index < candidates.Length; index++)
-            foreach (var field in new[] { "memberId", "name", "kind", "signature", "accessibility", "isStatic", "isAbstract", "isVirtual" })
+        {
+            foreach (var field in new[] { "memberId", "name", "kind", "signature", "accessibility" })
                 Assert.Equal(originalCandidates[index].GetProperty(field).ToString(), candidates[index].GetProperty(field).ToString());
+            foreach (var flag in new[] { "isStatic", "isAbstract", "isVirtual", "isOverride" })
+            {
+                var expected = originalCandidates[index].GetProperty(flag).GetBoolean();
+                var actual = candidates[index].TryGetProperty(flag, out var prop) && prop.GetBoolean();
+                Assert.Equal(expected, actual);
+                if (!expected)
+                    Assert.False(candidates[index].TryGetProperty(flag, out _));
+            }
+        }
         Assert.True(extended.TryGetProperty("details", out _));
         Assert.True(compactJson.Length < extendedJson.Length);
     }

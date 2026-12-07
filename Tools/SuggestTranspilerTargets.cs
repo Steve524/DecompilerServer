@@ -187,7 +187,8 @@ public static class SuggestTranspilerTargetsTool
             Accessibility = method.Accessibility.ToString(),
             IsStatic = method.IsStatic,
             IsAbstract = method.IsAbstract,
-            IsVirtual = method.IsVirtual
+            IsVirtual = method.IsVirtual,
+            IsOverride = method.IsOverride
         };
     }
 }

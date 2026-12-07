@@ -46,7 +46,7 @@ public static class GetImplementationsTool
 
             var implementationsList = implementations.ToList();
 
-            var startIndex = ParseCursor(cursor);
+            var startIndex = ToolValidation.ParseCursor(cursor);
             var pageItems = implementationsList.Skip(startIndex).Take(limit).ToList();
             var hasMore = startIndex + limit < implementationsList.Count;
             var nextCursor = hasMore ? (startIndex + limit).ToString() : null;
@@ -56,16 +56,5 @@ public static class GetImplementationsTool
 
             return result;
         });
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 }

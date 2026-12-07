@@ -58,6 +58,91 @@ public static class IlAnalysisService
             Instructions: instructions);
     }
 
+    internal static bool TryReadNextInstruction(
+        byte[] il,
+        ref int pos,
+        out int offset,
+        out byte code,
+        out OpCode opCode,
+        out int intOperand)
+    {
+        offset = pos;
+        code = 0;
+        opCode = default;
+        intOperand = 0;
+
+        if ((uint)pos >= (uint)il.Length)
+            return false;
+
+        code = il[pos++];
+        if (code == 0xFE)
+        {
+            if (pos >= il.Length)
+                return false;
+            opCode = MultiByteOpCodes[il[pos++]];
+        }
+        else
+        {
+            opCode = SingleByteOpCodes[code];
+        }
+
+        switch (opCode.OperandType)
+        {
+            case OperandType.InlineBrTarget:
+            case OperandType.InlineField:
+            case OperandType.InlineI:
+            case OperandType.InlineMethod:
+            case OperandType.InlineSig:
+            case OperandType.InlineString:
+            case OperandType.InlineTok:
+            case OperandType.InlineType:
+                if (pos > il.Length - 4)
+                    return false;
+                intOperand = BitConverter.ToInt32(il, pos);
+                pos += 4;
+                break;
+            case OperandType.ShortInlineR:
+                if (pos > il.Length - 4)
+                    return false;
+                pos += 4;
+                break;
+            case OperandType.ShortInlineBrTarget:
+            case OperandType.ShortInlineI:
+            case OperandType.ShortInlineVar:
+                if (pos > il.Length - 1)
+                    return false;
+                intOperand = il[pos];
+                pos += 1;
+                break;
+            case OperandType.InlineVar:
+                if (pos > il.Length - 2)
+                    return false;
+                intOperand = BitConverter.ToUInt16(il, pos);
+                pos += 2;
+                break;
+            case OperandType.InlineI8:
+            case OperandType.InlineR:
+                if (pos > il.Length - 8)
+                    return false;
+                pos += 8;
+                break;
+            case OperandType.InlineSwitch:
+                if (pos > il.Length - 4)
+                    return false;
+                var count = BitConverter.ToInt32(il, pos);
+                pos += 4;
+                if (count < 0 || (long)count * 4 > il.Length - pos)
+                    return false;
+                pos += count * 4;
+                break;
+            case OperandType.InlineNone:
+            default:
+                break;
+        }
+
+        return pos > offset;
+    }
+
     public static IEnumerable<IlInstructionInfo> ReadInstructions(byte[] il, MetadataReader metadata)
     {
         var position = 0;
@@ -68,6 +153,8 @@ public static class IlAnalysisService
             var code = il[position++];
             if (code == 0xFE)
             {
+                if (position >= il.Length)
+                    yield break;
                 opCode = MultiByteOpCodes[il[position++]];
             }
             else
@@ -169,8 +256,12 @@ public static class IlAnalysisService
                     operandSummary = $"{(operandKind == "argument" ? "A" : "V")}_{operand}";
                     break;
                 case OperandType.InlineSwitch:
+                    if (position > il.Length - 4)
+                        yield break;
                     var count = BitConverter.ToInt32(il, position);
                     position += 4;
+                    if (count < 0 || (long)count * 4 > il.Length - position)
+                        yield break;
                     var basePosition = position + 4 * count;
                     var targets = new int[count];
                     for (var i = 0; i < count; i++)

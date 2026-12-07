@@ -8,7 +8,7 @@ namespace DecompilerServer;
 [McpServerToolType]
 public static class GetMembersOfTypeTool
 {
-    [McpServerTool(ReadOnly = true), Description("List members with filters and pagination; generated members/accessors are hidden unless includeCompilerGenerated=true. Modes: 'ids', 'discovery', 'signatures' (default), 'full'.")]
+    [McpServerTool(ReadOnly = true), Description("List type members (modes: ids, discovery, signatures, full; paged).")]
     public static string GetMembersOfType(string typeId, string? kind = null, string? accessibility = null, bool? isStatic = null, bool includeInherited = false, int limit = 100, string? cursor = null, string mode = "signatures", string? contextAlias = null, bool includeCompilerGenerated = false)
     {
         return ResponseFormatter.TryExecute(() =>
@@ -63,7 +63,7 @@ public static class GetMembersOfTypeTool
             var sortedMembers = members.OrderBy(m => m.Accessibility == Accessibility.Public ? 0 : 1).ThenBy(m => m.Name, StringComparer.Ordinal).ThenBy(m => m.SymbolKind).ToList();
 
             // Apply pagination
-            var startIndex = ParseCursor(cursor);
+            var startIndex = ToolValidation.ParseCursor(cursor);
 
             var pageItems = sortedMembers
                 .Skip(startIndex)
@@ -83,17 +83,6 @@ public static class GetMembersOfTypeTool
     private static IEnumerable<IMember> GetDirectMembers(ITypeDefinition type)
     {
         return TypeSurfaceComparer.GetAddressableMembers(type);
-    }
-
-    private static int ParseCursor(string? cursor)
-    {
-        if (string.IsNullOrWhiteSpace(cursor))
-            return 0;
-
-        if (!int.TryParse(cursor, out var startIndex) || startIndex < 0)
-            throw new ArgumentException("cursor must be a non-negative integer.", nameof(cursor));
-
-        return startIndex;
     }
 
     private static IEnumerable<IMember> GetAllMembersIncludingInherited(ITypeDefinition type)
@@ -152,7 +141,8 @@ public static class GetMembersOfTypeTool
             Accessibility = member.Accessibility.ToString(),
             IsStatic = member.IsStatic,
             IsAbstract = member.IsAbstract,
-            IsVirtual = member.IsVirtual
+            IsVirtual = member.IsVirtual,
+            IsOverride = member.IsOverride
         };
     }
 

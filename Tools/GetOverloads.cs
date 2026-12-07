@@ -21,8 +21,21 @@ public static class GetOverloadsTool
                 throw new InvalidOperationException("No assembly loaded");
             }
 
-            _ = ToolValidation.ResolveMethodOrThrow(session, memberId);
-            var overloads = inheritanceAnalyzer.GetOverloads(memberId);
+            IEnumerable<MemberSummary> overloads;
+            try
+            {
+                var method = ToolValidation.ResolveMethodOrThrow(session, memberId);
+                overloads = inheritanceAnalyzer.GetOverloads(session.MemberResolver.GenerateMemberId(method));
+            }
+            catch (ToolErrorException ex) when (ex.Code == "ambiguous_member" && ex.DetailsPayload is AmbiguousMemberDetails details)
+            {
+                // get_overloads is explicitly for overloaded names; return all matching method overloads.
+                var methodCandidates = details.Candidates.Where(c => c.Kind is "Method" or "Constructor").ToArray();
+                if (methodCandidates.Length == 0)
+                    throw;
+                overloads = methodCandidates;
+            }
+
             var overloadList = overloads
                 .OrderBy(m => GetParameterCount(m.Signature))
                 .ThenBy(m => m.Signature)

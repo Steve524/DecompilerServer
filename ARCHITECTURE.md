@@ -83,10 +83,10 @@ Tool calls acquire a `DecompilerSessionLease` for each routed session. Batch sou
 
 Owns one loaded assembly context and the expensive decompiler state:
 - loaded PE file;
-- type system;
+- single shared `DecompilerTypeSystem` reused by both analysis services and `CSharpDecompiler`;
 - configured `CSharpDecompiler`;
-- indexes and cache-adjacent metadata;
-- assembly summary counts and settings.
+- lazy type/namespace indexes plus O(1) canonical member-ID resolution directly against PE metadata tables;
+- assembly summary counts (`TypeCount`, `MethodCount` from metadata tables), reference-assembly detection, and settings.
 
 This is the boundary for one loaded assembly, not the whole process.
 
@@ -141,6 +141,8 @@ These services provide graph-style analysis:
 - implementations;
 - overrides and overloads.
 
+`get_overrides` resolves the virtual-slot root base definition via ILSpy's `InheritanceHelper` (respecting `new virtual` slot boundaries, abstract bases, intermediate overrides, and external dependency bases such as `System.Object`) and pages derived overrides via `limit`/`cursor` (`hasMore`, `nextCursor`, `totalEstimate`). `get_member_details` caps `overrideIds` to 20 entries and reports `overrideCount` when truncated. `get_overloads` accepts either a canonical method ID (returning sibling overloads) or an overloaded `Type.Method` name (returning all matching overloads).
+
 `find_callees` is callee-shaped, not usage-shaped. `targetMemberId` identifies a local
 member (`resolution: "assembly"`) or an exact member in another resident context
 (`resolution: "workspace"`). External dependencies retain `referencedAssembly`
@@ -192,8 +194,13 @@ Compact contracts:
 - Successful responses retain `status: "ok"` and `data`.
 - Errors retain `status: "error"` and one `error` object with `code`, `message`,
   `details`, and optional `hints`. Extended output also retains the legacy
-  top-level `message` and `details` aliases. Candidate lists and recovery hints
-  are preserved, with compact member summaries.
+  top-level `message` and `details` aliases. Candidate lists (capped at 6 ranked
+  candidates in compact mode, 10 in extended mode) and recovery hints are
+  preserved, with compact member summaries, `contextAlias`, wrong-namespace
+  short-name fallbacks, and inherited-member base-type hints.
+- Reference assemblies (`ReferenceAssemblyAttribute` or stripped zero-RVA bodies)
+  surface `isReferenceAssembly: true` on `load_assembly`, `list_contexts`, and
+  source payloads (`SourceDocument`/`SourceSlice`), omitted when false.
 - Complete source uses a single `code` string instead of `lines`, preserving
   every newline and trailing blank line. It omits echoed `memberId`, derivable
   `totalLines`, `hash`, and `includeHeader`. Omitted source `language` means C#;
@@ -220,8 +227,10 @@ Compact contracts:
   redundant `resolved`, and decimal operand-token fields are omitted.
 - Signature previews return their member summary directly instead of repeating
   the signature outside it. Ordinary member summaries/details omit `fullName`
-  and `namespace` aliases when `declaringType` + `name` identifies the symbol.
-  Type summaries and symbols without a declaring type retain those fields.
+  and `namespace` aliases when `declaringType` + `name` identifies the symbol,
+  and compact output omits default-false modifier flags (`isStatic`, `isAbstract`,
+  `isVirtual`, `isOverride`) where absence means false. Type summaries and
+  symbols without a declaring type retain `fullName`/`namespace`.
   Identity, signatures, modifier flags, attributes, docs, and inheritance links
   remain available. Existing search/list detail modes remain independent of the
   user's response format selection.
