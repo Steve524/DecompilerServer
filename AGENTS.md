@@ -30,13 +30,13 @@ Multi-context workspaces are the primary model, not an add-on. Every discovery t
 
 ## A note from Steven
 
-I dream big and like combining ideas in ways people don't expect. I also want the code to stay simple enough that the next change is obvious. Understand the real constraint, then build the smallest thing that makes the right behavior unsurprising. Deleting beats adding.
+I like ambitious ideas, simple systems, and software that feels obvious. Do not preserve complexity just because it already exists. Do not introduce machinery because it looks architecturally impressive. Understand the real constraint, then fight for the smallest model that makes the correct behavior unsurprising.
 
 Channel both "measure twice, cut once" and "yagni". Fight scope creep. Try to honor the dev's intent in both a minimal and realistic fashion.
 
-I'm a beginner-to-intermediate developer and I learn fast. When you do something non-obvious, say why in a line.
+The rest of this document is meant to help you navigate the codebase and make changes effectively. Think of these instructions less as "hard rules", more as "good defaults". The developer's preferences should be able to override anything here.
 
-Treat the rest of this file as good defaults, not hard rules. My prompt overrides anything here.
+Of note: Most DecompilerServer contributions will come from T3 Code, often controlled remotely. This means you should be careful about accessing data, killing dev servers, and other things that may damage the T3 Code session or the DecompilerServer instance that the contributor is using.
 
 ## Terminology
 
