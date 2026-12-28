@@ -123,6 +123,7 @@ jobs:
           -r ${{ matrix.rid }}
           --self-contained false
           -p:PublishSingleFile=true
+          -p:PublishReadyToRun=true
           -p:DebugSymbols=false
           -p:DebugType=None
           -o out/publish/${{ matrix.rid }}
