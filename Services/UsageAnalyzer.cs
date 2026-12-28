@@ -17,8 +17,8 @@ public class UsageAnalyzer
     private readonly MemberResolver _memberResolver;
     private readonly BoundedCache<string, List<UsageReference>> _usageCache = new(256, 16 * 1024 * 1024, list => 128 + list.Sum(item => 128L + item.InMember.Length * 2 + item.InType.Length * 2));
     private readonly BoundedCache<string, List<StringLiteralReference>> _stringLiteralCache = new(256, 8 * 1024 * 1024, LiteralBytes);
-    private readonly BoundedCache<string, Dictionary<string, List<UsageReference>>> _referenceIndex = new(1, 64 * 1024 * 1024,
-        index => index.Sum(entry => 128L + entry.Key.Length * 2 + entry.Value.Sum(item => 128L + item.InMember.Length * 2 + item.InType.Length * 2)));
+    private readonly BoundedCache<string, Dictionary<string, List<ReferenceSite>>> _referenceIndex = new(1, 64 * 1024 * 1024,
+        index => index.Sum(entry => 128L + entry.Key.Length * 2 + entry.Value.Capacity * 12L));
     private readonly BoundedCache<string, List<StringLiteralReference>> _literalIndex = new(1, 16 * 1024 * 1024, LiteralBytes);
     private int _referenceIndexBuilds;
     private int _literalIndexBuilds;
@@ -75,94 +75,95 @@ public class UsageAnalyzer
             targetIds.Add(_memberResolver.GenerateMemberId(target is IMember member ? member.MemberDefinition : target));
 
         var index = _referenceIndex.GetOrAdd("references", _ => BuildReferenceIndex());
+        var module = (MetadataModule)_contextManager.GetCompilation().MainModule;
         return targetIds.SelectMany(id => index.GetValueOrDefault(id) ?? [])
+            .Select(site => ToUsageReference(site, module))
             .OrderBy(item => item.InMember, StringComparer.Ordinal).ThenBy(item => item.Offset).ToList();
     }
 
-    private Dictionary<string, List<UsageReference>> BuildReferenceIndex()
+    // A large game assembly has about 800,000 sites, so the index stores 12 bytes each and fills in names per query.
+    private readonly record struct ReferenceSite(int MethodToken, int Offset, UsageKind Kind);
+
+    private UsageReference ToUsageReference(ReferenceSite site, MetadataModule module)
+    {
+        var method = module.GetDefinition((MethodDefinitionHandle)MetadataTokens.EntityHandle(site.MethodToken));
+        return new UsageReference
+        {
+            InMember = _memberResolver.GenerateMemberId(method),
+            InType = method.DeclaringTypeDefinition!.FullName,
+            Kind = site.Kind,
+            Offset = site.Offset,
+            MemberName = method.Name
+        };
+    }
+
+    private Dictionary<string, List<ReferenceSite>> BuildReferenceIndex()
     {
         Interlocked.Increment(ref _referenceIndexBuilds);
-        var index = new Dictionary<string, List<UsageReference>>(StringComparer.Ordinal);
-        var tokenIds = new Dictionary<int, string?>();
         var peFile = _contextManager.GetPEFile();
         var metadata = peFile.Metadata;
         var reader = peFile.Reader;
-        var mainMvid = _contextManager.Mvid;
-        var module = _contextManager.GetCompilation().MainModule as ICSharpCode.Decompiler.TypeSystem.MetadataModule;
+        var sitesByToken = new Dictionary<int, List<ReferenceSite>>();
 
-        foreach (var type in _contextManager.GetAllTypes())
+        foreach (var handle in metadata.MethodDefinitions)
         {
-            var typeFullName = type.FullName;
-            foreach (var method in TypeSurfaceComparer.GetAddressableMembers(type).OfType<IMethod>())
+            var methodDef = metadata.GetMethodDefinition(handle);
+            if (methodDef.RelativeVirtualAddress == 0)
+                continue;
+
+            var il = reader.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes();
+            if (il == null || il.Length == 0)
+                continue;
+
+            var methodToken = MetadataTokens.GetToken(handle);
+            var pos = 0;
+            while (IlAnalysisService.TryReadNextInstruction(il, ref pos, out var offset, out var code, out _, out var token))
             {
-                if (method.MetadataToken.IsNil || method.MetadataToken.Kind != HandleKind.MethodDefinition)
+                UsageKind usageKind;
+                if (code == 0x28 || code == 0x6F) // call / callvirt
+                    usageKind = UsageKind.Call;
+                else if (code == 0x73) // newobj
+                    usageKind = UsageKind.NewObject;
+                else if (code == 0x7B || code == 0x7E) // ldfld / ldsfld
+                    usageKind = UsageKind.FieldRead;
+                else if (code == 0x7D || code == 0x80) // stfld / stsfld
+                    usageKind = UsageKind.FieldWrite;
+                else
                     continue;
 
-                var methodDef = metadata.GetMethodDefinition((MethodDefinitionHandle)method.MetadataToken);
-                if (methodDef.RelativeVirtualAddress == 0)
-                    continue;
-
-                var il = reader.GetMethodBody(methodDef.RelativeVirtualAddress).GetILBytes();
-                if (il == null || il.Length == 0)
-                    continue;
-
-                string? methodId = null;
-                var pos = 0;
-                while (IlAnalysisService.TryReadNextInstruction(il, ref pos, out var offset, out var code, out _, out var token))
-                {
-                    UsageKind usageKind;
-                    if (code == 0x28 || code == 0x6F) // call / callvirt
-                        usageKind = UsageKind.Call;
-                    else if (code == 0x73) // newobj
-                        usageKind = UsageKind.NewObject;
-                    else if (code == 0x7B || code == 0x7E) // ldfld / ldsfld
-                        usageKind = UsageKind.FieldRead;
-                    else if (code == 0x7D || code == 0x80) // stfld / stsfld
-                        usageKind = UsageKind.FieldWrite;
-                    else
-                        continue;
-
-                    if (!tokenIds.TryGetValue(token, out var identity))
-                    {
-                        var handle = MetadataTokens.EntityHandle(token);
-                        if (mainMvid != null && handle.Kind == HandleKind.MethodDefinition)
-                        {
-                            identity = $"{mainMvid}:{token:X8}:M";
-                        }
-                        else if (mainMvid != null && handle.Kind == HandleKind.FieldDefinition)
-                        {
-                            identity = $"{mainMvid}:{token:X8}:F";
-                        }
-                        else
-                        {
-                            IEntity? entity = null;
-                            if (module != null)
-                            {
-                                try { entity = module.ResolveEntity(handle); } catch { }
-                            }
-                            if (entity is IMember member) entity = member.MemberDefinition;
-                            identity = entity != null && !entity.MetadataToken.IsNil ? _memberResolver.GenerateMemberId(entity) : null;
-                        }
-                        tokenIds[token] = identity;
-                    }
-                    if (identity == null)
-                        continue;
-
-                    methodId ??= _memberResolver.GenerateMemberId(method);
-                    if (!index.TryGetValue(identity, out var sites))
-                        index[identity] = sites = [];
-                    sites.Add(new UsageReference
-                    {
-                        InMember = methodId,
-                        InType = typeFullName,
-                        Kind = usageKind,
-                        Offset = offset,
-                        MemberName = method.Name
-                    });
-                }
+                if (!sitesByToken.TryGetValue(token, out var sites))
+                    sitesByToken[token] = sites = [];
+                sites.Add(new ReferenceSite(methodToken, offset, usageKind));
             }
         }
+
+        // Several tokens can name one member (generic instantiations, for example), so merge them by member ID.
+        var index = new Dictionary<string, List<ReferenceSite>>(sitesByToken.Count, StringComparer.Ordinal);
+        foreach (var (token, sites) in sitesByToken)
+        {
+            var identity = GetReferenceIdentity(MetadataTokens.EntityHandle(token));
+            if (identity == null)
+                continue;
+            if (index.TryGetValue(identity, out var existing))
+                existing.AddRange(sites);
+            else
+                index[identity] = sites;
+        }
+        foreach (var sites in index.Values)
+            sites.TrimExcess();
         return index;
+    }
+
+    private string? GetReferenceIdentity(EntityHandle handle)
+    {
+        // Members of this assembly need no entity lookup.
+        if (_contextManager.Mvid is { } mvid && handle.Kind is HandleKind.MethodDefinition or HandleKind.FieldDefinition)
+            return $"{mvid}:{MetadataTokens.GetToken(handle):X8}:{(handle.Kind == HandleKind.MethodDefinition ? 'M' : 'F')}";
+
+        var entity = ResolveEntity(handle);
+        if (entity is IMember member)
+            entity = member.MemberDefinition;
+        return entity != null && !entity.MetadataToken.IsNil ? _memberResolver.GenerateMemberId(entity) : null;
     }
 
     private static long LiteralBytes(List<StringLiteralReference> items) => 128 + items.Sum(item => 128L + (item.Value.Length + item.ContainingMember.Length + item.ContainingType.Length) * 2);
